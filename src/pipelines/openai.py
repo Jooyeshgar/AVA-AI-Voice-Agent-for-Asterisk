@@ -295,6 +295,8 @@ class OpenAISTTAdapter(STTComponent):
             "Authorization": f"Bearer {api_key}",
             "User-Agent": "Asterisk-AI-Voice-Agent/1.0",
         }
+        if call_id:
+            headers["X-Call-ID"] = str(call_id)
 
         url = merged["stt_base_url"]
         timeout_sec = float(merged.get("request_timeout_sec", self._default_timeout))
@@ -1048,6 +1050,8 @@ class OpenAITTSAdapter(TTSComponent):
             merged["response_format"] = response_format
 
         headers = _make_http_headers(merged)
+        if call_id:
+            headers["X-Call-ID"] = str(call_id)
         url = merged["tts_base_url"]
 
         # Per OpenAI API spec (/v1/audio/speech), request field is `response_format` (not `format`).
@@ -1072,7 +1076,141 @@ class OpenAITTSAdapter(TTSComponent):
                 body_text = raw.decode("utf-8", errors="ignore")
                 return resp.status, raw, body_text
 
-        status, data, body = await _post_tts(payload)
+        status: int
+        data: bytes
+        body: str
+        if response_format == "pcm":
+            t0 = time.perf_counter()
+            ttfa_ms: Optional[float] = None
+            source_rate = int(
+                merged.get("source_format", {}).get("sample_rate")
+                or merged.get("source_sample_rate_hz")
+                or merged.get("pcm_sample_rate_hz")
+                or 24000
+            )
+            target_encoding = str(merged["target_format"]["encoding"])
+            target_rate = int(merged["target_format"]["sample_rate"])
+            output_resampler = str(merged["output_resampler"])
+            chunk_ms = int(merged.get("chunk_size_ms", self._chunk_size_ms))
+            bytes_per_sample = _bytes_per_sample(target_encoding)
+            frame_bytes = max(bytes_per_sample, int(target_rate * (chunk_ms / 1000.0) * bytes_per_sample))
+
+            pcm_buf = bytearray()
+            out_buf = bytearray()
+            resample_state = None
+            header_checked = False
+            total_out_bytes = 0
+
+            async with self._session.post(url, json=payload, headers=headers, timeout=merged["timeout_sec"]) as resp:
+                if resp.status >= 400:
+                    raw = await resp.read()
+                    status = resp.status
+                    data = raw
+                    body = raw.decode("utf-8", errors="ignore")
+                else:
+                    async for raw_chunk in resp.content.iter_chunked(3840):
+                        if not raw_chunk:
+                            continue
+                        pcm_buf.extend(raw_chunk)
+
+                        if not header_checked:
+                            if len(pcm_buf) >= 12 and pcm_buf[:4] == b"RIFF" and pcm_buf[8:12] == b"WAVE":
+                                if len(pcm_buf) < 44:
+                                    continue
+                                parsed_rate = int.from_bytes(pcm_buf[24:28], "little")
+                                if 8000 <= parsed_rate <= 96000:
+                                    source_rate = parsed_rate
+                                data_idx = pcm_buf.find(b"data", 12)
+                                if 0 <= data_idx <= 4096:
+                                    if len(pcm_buf) < data_idx + 8:
+                                        continue
+                                    del pcm_buf[: data_idx + 8]
+                                    header_checked = True
+                                elif len(pcm_buf) >= 512:
+                                    del pcm_buf[:44]
+                                    header_checked = True
+                                else:
+                                    continue
+                            elif len(pcm_buf) >= 12:
+                                header_checked = True
+                            else:
+                                continue
+
+                        # Drain in multiples of 6 bytes (3 int16 samples -> exact alignment for 24kHz->8kHz/16kHz)
+                        take = (len(pcm_buf) // 6) * 6
+                        if take > 0:
+                            block = bytes(pcm_buf[:take])
+                            del pcm_buf[:take]
+                            if source_rate != target_rate:
+                                block, resample_state = resample_audio(
+                                    block,
+                                    source_rate,
+                                    target_rate,
+                                    state=resample_state,
+                                    mode=output_resampler,
+                                )
+                            encoded = convert_pcm16le_to_target_format(block, target_encoding)
+                            if encoded:
+                                out_buf.extend(encoded)
+                            while len(out_buf) >= frame_bytes:
+                                frame = bytes(out_buf[:frame_bytes])
+                                del out_buf[:frame_bytes]
+                                if ttfa_ms is None:
+                                    ttfa_ms = (time.perf_counter() - t0) * 1000.0
+                                total_out_bytes += len(frame)
+                                yield frame
+
+                    # Stream EOF: strip WAV header if tiny response < 44 bytes remained unchecked
+                    if not header_checked and len(pcm_buf) >= 12 and pcm_buf[:4] == b"RIFF" and pcm_buf[8:12] == b"WAVE":
+                        parsed_rate = int.from_bytes(pcm_buf[24:28], "little") if len(pcm_buf) >= 28 else source_rate
+                        if 8000 <= parsed_rate <= 96000:
+                            source_rate = parsed_rate
+                        data_idx = pcm_buf.find(b"data", 12)
+                        if 0 <= data_idx <= 4096 and len(pcm_buf) >= data_idx + 8:
+                            del pcm_buf[: data_idx + 8]
+                        elif len(pcm_buf) >= 44:
+                            del pcm_buf[:44]
+                        else:
+                            pcm_buf.clear()
+
+                    rem_take = (len(pcm_buf) // 2) * 2
+                    if rem_take > 0:
+                        block = bytes(pcm_buf[:rem_take])
+                        if source_rate != target_rate:
+                            block, resample_state = resample_audio(
+                                block,
+                                source_rate,
+                                target_rate,
+                                state=resample_state,
+                                mode=output_resampler,
+                            )
+                        encoded = convert_pcm16le_to_target_format(block, target_encoding)
+                        if encoded:
+                            out_buf.extend(encoded)
+
+                    while out_buf:
+                        take_out = min(frame_bytes, len(out_buf))
+                        frame = bytes(out_buf[:take_out])
+                        del out_buf[:take_out]
+                        if ttfa_ms is None:
+                            ttfa_ms = (time.perf_counter() - t0) * 1000.0
+                        total_out_bytes += len(frame)
+                        yield frame
+
+                    total_ms = (time.perf_counter() - t0) * 1000.0
+                    logger.info(
+                        "OpenAI TTS streaming synthesis completed",
+                        call_id=call_id,
+                        ttfa_ms=round(ttfa_ms or 0.0, 1),
+                        total_ms=round(total_ms, 1),
+                        output_bytes=total_out_bytes,
+                        source_rate=source_rate,
+                        target_encoding=target_encoding,
+                        target_sample_rate=target_rate,
+                    )
+                    return
+        else:
+            status, data, body = await _post_tts(payload)
         if status >= 400:
             body_lower = (body or "").lower()
             # Some OpenAI accounts do not have access to all TTS models. If we hit an invalid model error,

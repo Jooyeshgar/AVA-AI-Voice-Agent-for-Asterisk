@@ -333,3 +333,14 @@ secrets/**
 # Frontend source components are not runtime log artifacts.
 !admin_ui/frontend/src/components/logs/
 !admin_ui/frontend/src/components/logs/*.tsx
+
+# --- Jooyeshgar local safety rules ---
+.env.bak*
+.preflight-ok
+*.bak
+*.bak*
+data/asterisk_status.json
+data/provider_patterns.json
+data/operator/
+# Track local pipeline/no_input/barge_in config (uses ${ENV} placeholders only, no hardcoded secrets)
+!config/ai-agent.local.yaml

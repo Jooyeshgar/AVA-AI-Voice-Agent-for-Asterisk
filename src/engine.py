@@ -17439,7 +17439,7 @@ class Engine:
         except GoogleGenerationIncompleteError:
             logger.warning("Google call response truncated; using spoken fallback", call_id=call_id)
             return LLMResponse(
-                text="I'm sorry, I couldn't complete that response. Could you ask again?"
+                text="ببخشید، نتونستم پاسخ رو کامل کنم؛ می‌شه یک بار دیگه بفرمایید؟"
             )
 
     async def _ensure_pipeline_runner(self, session: CallSession, *, forced: bool = False) -> None:
@@ -18313,7 +18313,7 @@ class Engine:
                             policy_source=_overlap_source,
                             tools_configured=bool((llm_options or {}).get("tools")),
                         )
-                        _SENTENCE_RE = re.compile(r"[.!?]\s+")
+                        _SENTENCE_RE = re.compile(r"[.!?؟؛]\s+")
                         sentence_buffer = ""
                         full_response_text = ""
                         first_tts_ts: Optional[float] = None
@@ -19111,7 +19111,7 @@ class Engine:
                                         from src.tools.adapters.sanitize import prepare_pipeline_tool_result
                                         tool_result_msg, continuation_context, continuation_options = prepare_pipeline_tool_result(
                                             name, result,
-                                            llm_options if result.get("internal_notification") else pipeline.llm_options,
+                                            llm_options if result.get("internal_notification") else {**(llm_options or {}), "tools": [], "tools_enabled": False},  # local fix: keep Agent prompt on tool continuation
                                         )
                                         # Tool protocol messages are LLM context only. Keep
                                         # persisted conversation_history transcript-only.
@@ -19132,13 +19132,137 @@ class Engine:
                                                 "prior_messages": _sanitize_for_llm(llm_context_history),
                                                 **continuation_context,
                                             }
-                                            llm_response = await self._generate_pipeline_response(
-                                                pipeline.llm_adapter,
-                                                call_id,
-                                                "",  # Empty transcript - tool result already in context
-                                                context_for_llm,
-                                                continuation_options,
-                                            )
+                                            llm_response = None
+                                            _cont_streamed = False
+                                            if (
+                                                not result.get("internal_notification")
+                                                and getattr(pipeline.llm_adapter, "supports_streaming", False)
+                                                and self._pipeline_tts_uses_streaming(pipeline)
+                                            ):
+                                                if not self._pipeline_output_allowed(
+                                                    call_id,
+                                                    session,
+                                                    stage="tool-continuation-tts",
+                                                ):
+                                                    return
+                                                cont_stream_q: asyncio.Queue = asyncio.Queue(maxsize=256)
+                                                cont_stream_id: Optional[str] = None
+                                                cont_any_audio = False
+                                                cont_full_text = ""
+                                                cont_sentence_buf = ""
+                                                _CONT_SENTENCE_RE = re.compile(r"[.!?؟؛]\s+")
+                                                cont_old_provider = getattr(session, "provider_name", None)
+                                                try:
+                                                    try:
+                                                        self._assign_session_provider(session, "pipeline")
+                                                        await self.session_store.upsert_call(session)
+                                                    except Exception:
+                                                        pass
+                                                    if self.streaming_playback_manager.active_streams.get(call_id):
+                                                        await self.streaming_playback_manager.stop_streaming_playback(
+                                                            call_id, drain=True
+                                                        )
+                                                    source_encoding, source_rate = self._pipeline_tts_source_format(pipeline)
+                                                    cont_stream_id = await self.streaming_playback_manager.start_streaming_playback(
+                                                        call_id,
+                                                        cont_stream_q,
+                                                        playback_type="pipeline-tts",
+                                                        source_encoding=source_encoding,
+                                                        source_sample_rate=source_rate,
+                                                    )
+                                                    if not cont_stream_id:
+                                                        raise RuntimeError("start_streaming_playback returned no stream_id")
+
+                                                    async def _speak_cont_fragment(fragment: str) -> None:
+                                                        nonlocal cont_any_audio
+                                                        if not fragment:
+                                                            return
+                                                        async for tts_chunk in pipeline.tts_adapter.synthesize(
+                                                            call_id, fragment, pipeline.tts_options
+                                                        ):
+                                                            if tts_chunk:
+                                                                cont_any_audio = True
+                                                                await self._put_pipeline_stream_chunk(
+                                                                    call_id, cont_stream_id, cont_stream_q, tts_chunk
+                                                                )
+
+                                                    async for token in pipeline.llm_adapter.generate_stream(
+                                                        call_id, "", context_for_llm, continuation_options
+                                                    ):
+                                                        cont_sentence_buf += token
+                                                        cont_full_text += token
+                                                        match = _CONT_SENTENCE_RE.search(cont_sentence_buf)
+                                                        if match:
+                                                            split_pos = match.end()
+                                                            to_speak = cont_sentence_buf[:split_pos].strip()
+                                                            cont_sentence_buf = cont_sentence_buf[split_pos:]
+                                                            if to_speak:
+                                                                await _speak_cont_fragment(to_speak)
+
+                                                    remainder = cont_sentence_buf.strip()
+                                                    if remainder:
+                                                        await _speak_cont_fragment(remainder)
+
+                                                    if cont_full_text.strip():
+                                                        response_text = cont_full_text.strip()
+                                                        await self._put_pipeline_stream_chunk(
+                                                            call_id, cont_stream_id, cont_stream_q, None
+                                                        )
+                                                        await self.streaming_playback_manager.stop_streaming_playback(
+                                                            call_id, drain=True
+                                                        )
+                                                        conversation_history.append(_ts_msg("assistant", response_text))
+                                                        session.conversation_history = list(conversation_history)
+                                                        await self.session_store.upsert_call(session)
+                                                        logger.info(
+                                                            "LLM continuation streaming response",
+                                                            preview=response_text[:80],
+                                                            call_id=call_id,
+                                                        )
+                                                        _cont_streamed = True
+                                                    else:
+                                                        await self.streaming_playback_manager.stop_streaming_playback(call_id)
+                                                except _PipelinePlaybackInterrupted:
+                                                    logger.info(
+                                                        "Pipeline tool continuation interrupted",
+                                                        call_id=call_id,
+                                                    )
+                                                    try:
+                                                        await self.streaming_playback_manager.stop_streaming_playback(call_id)
+                                                    except Exception:
+                                                        pass
+                                                    return
+                                                except Exception:
+                                                    logger.warning(
+                                                        "Pipeline tool continuation streaming failed; falling back to serial path",
+                                                        call_id=call_id,
+                                                        any_audio=cont_any_audio,
+                                                        exc_info=True,
+                                                    )
+                                                    try:
+                                                        await self.streaming_playback_manager.stop_streaming_playback(call_id)
+                                                    except Exception:
+                                                        pass
+                                                    if cont_any_audio and cont_full_text.strip():
+                                                        conversation_history.append(_ts_msg("assistant", cont_full_text.strip()))
+                                                        session.conversation_history = list(conversation_history)
+                                                        await self.session_store.upsert_call(session)
+                                                        _cont_streamed = True
+                                                finally:
+                                                    try:
+                                                        self._assign_session_provider(session, cont_old_provider)
+                                                        await self.session_store.upsert_call(session)
+                                                    except Exception:
+                                                        pass
+
+                                            if not _cont_streamed:
+                                                llm_response = await self._generate_pipeline_response(
+                                                    pipeline.llm_adapter,
+                                                    call_id,
+                                                    "",  # Empty transcript - tool result already in context
+                                                    context_for_llm,
+                                                    continuation_options,
+                                                )
                                             if llm_response:
                                                 # Handle text response if present
                                                 if getattr(llm_response, 'text', None):
@@ -19369,7 +19493,7 @@ class Engine:
                                                                 )
                                                                 return
                                                             if next_result.get("will_hangup"):
-                                                                farewell = next_result.get("message", "Goodbye!")
+                                                                farewell = next_result.get("message", "خدانگهدار.")
                                                                 conversation_history.append(_ts_msg("assistant", farewell))
                                                                 session.conversation_history = list(conversation_history)
                                                                 await self.session_store.upsert_call(session)

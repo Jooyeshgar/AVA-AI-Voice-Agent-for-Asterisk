@@ -1,0 +1,316 @@
+asterisk:
+  app_name: voicebot
+audiosocket:
+  advertise_host: 127.0.0.1
+default_provider: google_live
+providers:
+  google_live:
+    greeting: سلام، خوش آمدید. من دستیار صوتی شما هستم، چطور می‌تونم کمکتون کنم؟
+    instructions: شما یک دستیار صوتی فارسی‌زبان ایرانی هستید. همیشه به زبان فارسی
+      طبیعی، محترمانه و کوتاه (حداکثر ۱ تا ۲ جمله) پاسخ دهید. از علائم نگارشی پیچیده،
+      ایموجی یا لیست‌های نقطه‌ای استفاده نکنید چون پاسخ شما به‌صورت صوتی خوانده می‌شود.
+  elevenlabs_tts:
+    enabled: false
+  openai_stt:
+    enabled: true
+    api_key: ${OPENAI_API_KEY}
+    stt_base_url: http://127.0.0.1:8880/openrouter/v1/audio/transcriptions
+    stt_model: openai/whisper-large-v3-turbo
+    language: fa
+  openai_llm:
+    enabled: true
+    api_key: ${OPENAI_API_KEY}
+    chat_base_url: http://127.0.0.1:8880/openrouter/v1
+    chat_model: openai/gpt-6-luna
+    response_timeout_sec: 20
+  openai_tts:
+    enabled: true
+    api_key: ${OPENAI_API_KEY}
+    tts_base_url: http://127.0.0.1:8880/openrouter/v1/audio/speech
+    tts_model: google/gemini-3.8-flash-lite-tts
+    voice: Kore
+    request_timeout_sec: 20
+pipelines:
+  local_hybrid:
+    tools: null
+  pipeline_1:
+    stt: openai_stt
+    llm: openai_llm
+    tts: openai_tts
+    options:
+      stt:
+        api_key: not-needed
+        stt_base_url: http://127.0.0.1:8880/v1/audio/transcriptions
+        model: whisper-1
+      llm:
+        max_tokens: 160
+      tts:
+        api_key: not-needed
+        tts_base_url: http://127.0.0.1:8880/v1/audio/speech
+        tts_model: ava-82m
+        voice: ava
+  pipeline_2:
+    stt: openai_stt
+    llm: openai_llm
+    tts: openai_tts
+    options:
+      stt:
+        api_key: not-needed
+        stt_base_url: http://127.0.0.1:8880/v1/audio/transcriptions
+        model: whisper-1
+      llm:
+        max_tokens: 160
+  pipeline_3:
+    stt: openai_stt
+    llm: openai_llm
+    tts: openai_tts
+    options:
+      llm:
+        max_tokens: 160
+  pipeline_4:
+    stt: openai_stt
+    llm: openai_llm
+    tts: openai_tts
+    options:
+      stt:
+        stt_base_url: http://127.0.0.1:8880/openrouter/v1/audio/transcriptions?model=google/gemini-3.5-transcribe
+        model: whisper-1
+      llm:
+        chat_model: google/gemini-3.8-flash
+        model: google/gemini-3.8-flash
+        max_tokens: 160
+  pipeline_5:
+    stt: openai_stt
+    llm: openai_llm
+    tts: openai_tts
+    options:
+      stt:
+        api_key: not-needed
+        stt_base_url: http://127.0.0.1:8880/v1/audio/transcriptions
+        model: whisper-1
+      llm:
+        max_tokens: 160
+      tts:
+        api_key: not-needed
+        tts_base_url: http://127.0.0.1:8880/piper/v1/audio/speech
+        tts_model: tts-1
+        voice: fa_IR-amir-medium
+  pipeline_6:
+    stt: openai_stt
+    llm: openai_llm
+    tts: openai_tts
+    options:
+      stt:
+        api_key: not-needed
+        stt_base_url: http://127.0.0.1:8880/v1/audio/transcriptions
+        model: whisper-1
+      llm:
+        max_tokens: 160
+      tts:
+        api_key: not-needed
+        tts_base_url: http://127.0.0.1:8880/tiny-ava/v1/audio/speech
+        tts_model: tts-1
+        voice: parisa
+  pipeline_7:
+    stt: openai_stt
+    llm: openai_llm
+    tts: openai_tts
+    options:
+      stt:
+        api_key: not-needed
+        stt_base_url: http://127.0.0.1:8880/taraneh/v1/audio/transcriptions
+        model: whisper-1
+      llm:
+        max_tokens: 160
+      tts:
+        api_key: not-needed
+        tts_base_url: http://127.0.0.1:8880/tiny-ava/v1/audio/speech
+        tts_model: tts-1
+        voice: parisa
+  pipeline_8:
+    stt: openai_stt
+    llm: openai_llm
+    tts: openai_tts
+    options:
+      stt:
+        api_key: not-needed
+        stt_base_url: http://127.0.0.1:8880/taraneh/v1/audio/transcriptions
+        model: whisper-1
+      llm:
+        max_tokens: 160
+      tts:
+        api_key: not-needed
+        tts_base_url: http://127.0.0.1:8880/cilla-mini/v1/audio/speech
+        tts_model: tts-1
+        voice: default
+  pipeline_9:
+    stt: openai_stt
+    llm: openai_llm
+    tts: openai_tts
+    options:
+      stt:
+        api_key: not-needed
+        stt_base_url: http://127.0.0.1:8880/taraneh/v1/audio/transcriptions
+        model: whisper-1
+        language: fa
+      llm:
+        max_tokens: 160
+      tts:
+        api_key: not-needed
+        tts_base_url: http://127.0.0.1:8880/cilla-lite/v1/audio/speech
+        tts_model: tts-1
+        voice: default
+        response_format: pcm
+        source_format:
+          encoding: linear16
+          sample_rate: 24000
+  pipeline_10:
+    stt: openai_stt
+    llm: openai_llm
+    tts: openai_tts
+    options:
+      stt:
+        api_key: not-needed
+        stt_base_url: http://127.0.0.1:8880/taraneh/v1/audio/transcriptions
+        model: whisper-1
+        language: fa
+      llm:
+        max_tokens: 160
+      tts:
+        tts_base_url: http://127.0.0.1:8880/openrouter/v1/audio/speech
+        tts_model: google/gemini-3.8-flash-lite-tts
+        voice: Kore
+        response_format: pcm
+        source_format:
+          encoding: linear16
+          sample_rate: 24000
+  pipeline_11:
+    stt: openai_stt
+    llm: openai_llm
+    tts: openai_tts
+    options:
+      stt:
+        api_key: not-needed
+        stt_base_url: http://127.0.0.1:8880/taraneh/v1/audio/transcriptions
+        model: whisper-1
+        language: fa
+      llm:
+        chat_model: anthropic/claude-haiku-5-5
+        model: anthropic/claude-haiku-5-5
+        max_tokens: 160
+      tts:
+        api_key: not-needed
+        tts_base_url: http://127.0.0.1:8880/cilla-lite/v1/audio/speech
+        tts_model: tts-1
+        voice: default
+        response_format: pcm
+        source_format:
+          encoding: linear16
+          sample_rate: 24000
+no_input:
+  enabled: true
+  inbound_enabled: true
+  outbound_enabled: false
+  initial_timeout_sec: 30
+  grace_timeout_sec: 15
+  max_check_ins: 1
+  check_in_message: ببخشید، هنوز پشت خط هستید؟ اگه سوالی دارید در خدمتم.
+  final_message: متأسفانه صدایی از شما دریافت نشد؛ هر زمان نیاز به راهنمایی داشتید دوباره تماس بگیرید. خدانگهدار.
+barge_in:
+  pipeline_talk_detect_enabled: false
+  pipeline_energy_threshold: 1200
+  post_tts_end_protection_ms: 250
+in_call_tools:
+  jooyeshgar_ask:
+    kind: in_call_http_lookup
+    enabled: true
+    is_global: false
+    description: Ask the Jooyeshgar assistant. Use it to find suppliers or products
+      listed on the Jooyeshgar B2B marketplace (send the product the caller wants),
+      and for questions about how Jooyeshgar works, such as registering, listing products,
+      membership, and buy offers. Send the caller's request as one clear Persian sentence.
+    timeout_ms: 30000
+    url: http://127.0.0.1:8880/jooyeshgar/ask
+    method: POST
+    headers:
+      Authorization: Bearer ${JOOYESHGAR_VOICEBOT_TOKEN}
+      Accept: application/json
+      Content-Type: application/json
+    parameters:
+    - name: question
+      type: string
+      description: 'The caller''s request or question as one clear Persian sentence,
+        for example: تامین کننده ماگ حرارتی دارید؟'
+      required: true
+    body_template: "{\n  \"question\": \"{question}\",\n  \"call_id\": \"{call_id}\"\
+      \n}\n"
+    return_raw_json: false
+    output_variables:
+      answer: answer
+    error_message: الان به اطلاعات جویشگر دسترسی ندارم. لطفاً با کارشناسان جویشگر
+      به شماره صفر سی و یک، سی و دو، دوازده، ده، نود و یک، تا نود و سه تماس بگیرید.
+mcp:
+  enabled: true
+  servers:
+    weather: null
+    aviation_atis: null
+    jooyeshgar:
+      transport: streamable_http
+      url: https://www.jooyeshgar.com/mcp
+      headers:
+        Authorization: Bearer ${JOOYESHGAR_MCP_TOKEN}
+      defaults:
+        timeout_ms: 10000
+        slow_response_threshold_ms: 0
+        slow_response_message: یک لحظه اجازه بدید بررسی کنم.
+      tools:
+      - name: search-suppliers
+        expose_as: mcp_jooyeshgar_search_suppliers
+      - name: search-faqs
+        expose_as: mcp_jooyeshgar_search_faqs
+tools:
+  hangup_call:
+    farewell_message: ممنون از تماستون، روز خوبی داشته باشید، خدانگهدار.
+    policy:
+      markers:
+        end_call:
+        - خداحافظ
+        - خدانگهدار
+        - فعلا خداحافظ
+        - فعلاً خداحافظ
+        - کاری ندارم
+        - سوالی ندارم
+        - امری نیست
+        - همین بود
+        - goodbye
+        - bye
+        - hangup
+        - hang up
+        - end call
+        - end the call
+        assistant_farewell:
+        - خداحافظ
+        - خدانگهدار
+        - روز خوبی داشته باشید
+        - وقت بخیر
+        - goodbye
+        - bye
+        - thank you for calling
+        - thanks for calling
+        affirmative:
+        - بله
+        - آره
+        - درسته
+        - بله بفرمایید
+        - "yes"
+        - yeah
+        - correct
+        negative:
+        - نه
+        - خیر
+        - لازم نیست
+        - نه ممنون
+        - نه مرسی
+        - no
+        - no thanks
+        - not needed
