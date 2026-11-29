@@ -89,6 +89,38 @@ See the validated configurations in `config/`:
 - `ai-agent.golden-elevenlabs.yaml` - ElevenLabs Agent (monolithic, premium voice)
 - `ai-agent.golden-local-hybrid.yaml` - Local Hybrid (pipeline, privacy-focused)
 
+For OpenAI-compatible LLM pipelines that emit text-form tool calls, set
+`options.llm.strip_tool_call_markup` to `true` to filter tool-call blocks
+from spoken output. Structured API tool calls continue through the normal
+tool system.
+
+For the Jooyeshgar phone pipeline, `options.llm.jev_fast_faq.replies` may
+define fixed `text` and local `wav` values for `company_name` and
+`about_jooyeshgar`. Short candidate questions race a scoped OpenRouter
+Decisions request against first output from the normal LLM. A matching WAV
+plays only when the Jev route wins with probability at least 0.90. Other
+turns and slow or failed decisions use the normal response path.
+
+Set `options.llm.jev_fast_faq.search` to `true` to allow Jev to select the
+existing read-only Jooyeshgar search tools for single-intent utterances with
+a locally extractable query. Agent tool permissions and the current schema
+still apply. Exact structured results can use a short template, and an
+immediate caller follow-up can select a seller from the same result.
+
+Set `options.stt.telephone_live_turns: true` for a streaming-downstream
+AudioSocket pipeline that uses the Persian Voice Server's chunked transcription
+endpoints. Configure the endpoint's silence duration as appropriate for the
+model. AVA sends fixed-size REST chunks, retains caller audio preceding a
+confirmed interruption, and waits for any final transcription in progress
+before requesting clarification. Conversation history counts whole synthesized
+segments after they are sent. The engine owns farewell playback and allows
+caller speech to interrupt it before it commits the hangup. This
+is a per-pipeline deployment setting. Other audio transports keep their
+existing behavior. `options.llm.jev_fast_faq.catalog_aliases` enables exact
+catalog normalization in the Jev route. These specialized settings are
+managed in deployment YAML alongside the endpoint profile.
+
+
 ### Additional Pipeline Providers (v6.4.0+)
 - **Azure Speech Service** — Modular STT (`azure_stt`) and TTS (`azure_tts`) pipeline adapters. See [Provider-Azure-Setup.md](Provider-Azure-Setup.md).
 - **MiniMax LLM** — Pipeline LLM adapter (`minimax_llm`). See [Provider-MiniMax-Setup.md](Provider-MiniMax-Setup.md).

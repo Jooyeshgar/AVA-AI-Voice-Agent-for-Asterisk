@@ -12,9 +12,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import time
 import uuid
 import wave
+from contextlib import aclosing
 from io import BytesIO
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Optional
@@ -31,7 +33,9 @@ from ..audio import (
 from ..config import AppConfig, OpenAIProviderConfig
 from ..logging_config import get_logger
 from .base import LLMComponent, STTComponent, TTSComponent, LLMResponse
+from .jev_routes import ASK, FAQS, SUPPLIERS, ask_candidate, search_candidate
 from ..tools.registry import tool_registry
+from ..tools.telephony.hangup_policy import text_contains_end_call_intent
 
 logger = get_logger(__name__)
 
@@ -415,6 +419,71 @@ def _pcm16le_to_wav(audio_pcm16: bytes, sample_rate_hz: int) -> bytes:
 # Milestone7: OpenAI Chat/Reatime LLM Adapter ------------------------------------
 
 
+_TOOL_OPEN_TAGS = ("<tool_call>", "&lt;tool_call&gt;")
+_TOOL_CLOSE_TAGS = ("</tool_call>", "&lt;/tool_call&gt;")
+_ALL_TOOL_TAGS = _TOOL_OPEN_TAGS + _TOOL_CLOSE_TAGS
+_TOOL_MARKUP = re.compile("|".join(map(re.escape, _ALL_TOOL_TAGS)), re.IGNORECASE)
+_TOOL_CLOSE_MARKUP = re.compile("|".join(map(re.escape, _TOOL_CLOSE_TAGS)), re.IGNORECASE)
+_TEXTUAL_HANGUP = re.compile(r"^\s*hangup_call\s*\(", re.IGNORECASE)
+
+
+class _ChatToolMarkupFilter:
+    """Drop textual tool blocks before streamed text reaches sentence splitting."""
+
+    def __init__(self) -> None:
+        self._pending = ""
+        self._inside = False
+        self._tool_prefix = ""
+        self.saw_hangup = False
+        self.has_text = False
+
+    def _note_tool_body(self, text: str) -> None:
+        self._tool_prefix += text[: max(0, 96 - len(self._tool_prefix))]
+        self.saw_hangup |= bool(_TEXTUAL_HANGUP.match(self._tool_prefix))
+
+    def feed(self, chunk: str) -> str:
+        text = self._pending + chunk
+        self._pending = ""
+        spoken = []
+        while text:
+            pattern = _TOOL_CLOSE_MARKUP if self._inside else _TOOL_MARKUP
+            match = pattern.search(text)
+            if match is None:
+                # Keep only a possible partial marker across stream chunks.
+                tags = _TOOL_CLOSE_TAGS if self._inside else _ALL_TOOL_TAGS
+                lower = text.lower()
+                for length in range(min(len(text), max(map(len, tags)) - 1), 0, -1):
+                    if any(tag.startswith(lower[-length:]) for tag in tags):
+                        self._pending = text[-length:]
+                        text = text[:-length]
+                        break
+                if self._inside:
+                    self._note_tool_body(text)
+                else:
+                    spoken.append(text)
+                break
+            before = text[:match.start()]
+            if self._inside:
+                self._note_tool_body(before)
+                self._inside = False
+            else:
+                spoken.append(before)
+                self._inside = match.group().lower() in _TOOL_OPEN_TAGS
+                self._tool_prefix = ""
+            text = text[match.end():]
+        result = "".join(spoken)
+        self.has_text |= bool(result.strip())
+        return result
+
+    def farewell_if_needed(self, transcript: str) -> str:
+        # Return voice text only. The engine owns call termination and checks caller intent.
+        if self.saw_hangup and not self.has_text and text_contains_end_call_intent(
+            transcript, ("خداحافظ", "خدا نگهدار", "خدانگهدار", "goodbye", "bye", "hang up")
+        ):
+            return "خداحافظ، روز خوبی داشته باشید."
+        return ""
+
+
 class OpenAILLMAdapter(LLMComponent):
     """# Milestone7: OpenAI LLM adapter supporting Chat Completions and Realtime."""
 
@@ -557,8 +626,13 @@ class OpenAILLMAdapter(LLMComponent):
                         return ""
 
                     message = choices[0].get("message") or {}
-                    content = message.get("content", "")
+                    content = message.get("content", "") or ""
                     tool_calls = message.get("tool_calls") or []
+                    if merged["strip_tool_call_markup"]:
+                        markup = _ChatToolMarkupFilter()
+                        content = markup.feed(content)
+                        if not tool_calls:
+                            content += markup.farewell_if_needed(transcript)
                     
                     # Log response
                     log_ctx = {
@@ -664,7 +738,214 @@ class OpenAILLMAdapter(LLMComponent):
             await websocket.close()
         return ""
 
+    @staticmethod
+    def _is_jev_faq_candidate(transcript: str) -> bool:
+        text = transcript.strip().replace("\u200c", " ").translate(str.maketrans("يكى", "یکی"))
+        if not text or len(text) > 140 or len(text.split()) > 18 or any(ch.isdigit() for ch in text):
+            return False
+        if re.search(r"فروشنده|قیمت|ایمیل|موبایل|ثبت.?نام|خداحافظ|https?://|@", text):
+            return False
+        if "شماره" in text and not re.search(r"شماره\s*(?:تماس|پشتیبانی|شرکت|مجموعه|جویشگر)", text):
+            return False
+        if len(text.split()) <= 4 and re.fullmatch(
+            r"(?:سلام|الو|وقت بخیر|خسته نباشید|روز بخیر|سلام وقت بخیر|سلام خسته نباشید|سلام روز بخیر|الو سلام)",
+            text,
+        ):
+            return True
+        return bool(re.search(
+            r"جویشگر|اسم.{0,20}(?:شرکت|مجموعه)|اسمتون|با کجا تماس|شما چیکار|شماره\s*(?:تماس|پشتیبانی|شرکت|مجموعه)|تلفن\s*(?:تماس|پشتیبانی|شرکت|مجموعه)|آدرس\s*سایت|وب.?سایت|سایتتون",
+            text,
+        ))
+
+    @staticmethod
+    def _is_jev_farewell_candidate(transcript: str) -> bool:
+        text = transcript.strip().replace("\u200c", " ").translate(str.maketrans("يكى", "یکی"))
+        if not text or len(text) > 100 or len(text.split()) > 14 or any(ch.isdigit() for ch in text):
+            return False
+        if "?" in text or "؟" in text:
+            return False
+        return bool(re.search(
+            r"خداحافظ|خدانگهدار|مزاحم\s*نمی\s*شم|کاری\s*ندارم|سوالی\s*ندارم|امری\s*نیست|همین\s*بود|زحمت\s*کشیدید|لطف\s*کردید|روز\s*خوش|فعلا",
+            text,
+        ))
+
+    @staticmethod
+    def _tool_supports_arg(allowed: list[dict], tool_name: str, arg_name: str | None = None) -> bool:
+        for schema in allowed:
+            function = schema.get("function") or {}
+            if function.get("name") != tool_name:
+                continue
+            if arg_name is None:
+                return True
+            params = function.get("parameters") or {}
+            if (
+                (params.get("properties") or {}).get(arg_name, {}).get("type") == "string"
+                and set(params.get("required") or []) <= {arg_name}
+            ):
+                return True
+        return False
+
+    async def _choose_jev_faq(
+        self, transcript: str, api_key: str, replies: dict, candidate: tuple[str, str] | None = None,
+    ) -> str | dict:
+        # Search queries are extracted locally and used only when Jev agrees on the route.
+        default_cfg = self._pipeline_defaults.get("jev_fast_faq")
+        decisions_url = (
+            getattr(self, "_current_jev_decisions_url", None)
+            or (default_cfg.get("decisions_url") if isinstance(default_cfg, dict) else None)
+            or "https://openrouter.ai/api/alpha/decisions"
+        )
+        is_local_proxy = decisions_url.startswith(("http://127.0.0.1", "http://localhost"))
+        if not is_local_proxy and (not isinstance(api_key, str) or not api_key.startswith("sk-or-")):
+            return ""
+        criteria = {
+            "greeting": "Only a simple greeting like سلام, الو, وقت بخیر, خسته نباشید with no product inquiry or other question.",
+            "company_name": "Only asks for the name of the business they just called (the service is Jooyeshgar).",
+            "about_jooyeshgar": "Only asks what Jooyeshgar is or what Jooyeshgar does in general.",
+            "contact_info": "Only asks for Jooyeshgar's own phone number, support contact number, or website address.",
+            "supplier": "The caller is asking whether a product is available, what types of a product you have, or wants a supplier/seller for a product (even with minor Persian speech-to-text typos).",
+            "faq": "The caller only asks how to do something on Jooyeshgar, such as registering an account or listing a product.",
+            "farewell": "The caller is clearly ending the call or saying goodbye, with no remaining question or request.",
+            "other": "Any other or mixed intent, such as exact stock or price, seller phone number, account-specific help, incomplete speech, or unrelated speech.",
+        }
+        if candidate and candidate[0] == ASK:
+            criteria["ask"] = "The caller asks about Jooyeshgar services, membership, pricing/plans, buy offers, or selling on Jooyeshgar."
+        payload = {
+            "model": "typesafe/jev-1.14",
+            "state": transcript,
+            "questions": {"route": {
+                "type": "choice",
+                "instructions": "Identify the sole intent of this Persian phone caller at Jooyeshgar. Select other if ambiguous or if it combines intents.",
+                "criteria": criteria,
+            }},
+        }
+        try:
+            async with asyncio.timeout(2.2):
+                await self._ensure_session()
+                assert self._session is not None
+                async with self._session.post(
+                    decisions_url,
+                    json=payload, headers={"Authorization": f"Bearer {api_key}"},
+                    allow_redirects=False,
+                ) as response:
+                    if response.status != 200:
+                        return ""
+                    result = (await response.json())["answers"]["route"]
+                    choice = result["choice"]
+                    probability = result["probabilities"][choice]
+        except (aiohttp.ClientError, TimeoutError, ValueError, TypeError, KeyError):
+            return ""
+        logger.info(
+            "Pipeline Jev decision",
+            choice=choice,
+            probability=probability,
+            candidate=candidate[0] if candidate else None,
+        )
+        if type(probability) not in (int, float) or not 0 <= probability <= 1:
+            return ""
+        if candidate:
+            tool, query = candidate
+            if (tool, choice) in ((SUPPLIERS, "supplier"), (FAQS, "faq")) and probability >= 0.75:
+                return {
+                    "id": f"call_{uuid.uuid4().hex}", "name": tool,
+                    "parameters": {"query": query}, "type": "function",
+                    "origin": "jev_quick_search",
+                }
+            if (tool, choice) == (ASK, "ask") and probability >= 0.80:
+                return {
+                    "id": f"call_{uuid.uuid4().hex}", "name": ASK,
+                    "parameters": {"question": query}, "type": "function",
+                    "origin": "jev_quick_search",
+                }
+            if (tool, choice) == ("farewell", "farewell") and probability >= 0.88:
+                return {
+                    "id": f"call_{uuid.uuid4().hex}", "name": "hangup_call",
+                    "parameters": {}, "type": "function",
+                    "origin": "jev_quick_farewell",
+                }
+            return ""
+        reply = replies.get(choice) if isinstance(replies, dict) else None
+        if (
+            choice in ("company_name", "about_jooyeshgar", "contact_info", "greeting")
+            and probability >= 0.85
+            and isinstance(reply, dict)
+            and isinstance(reply.get("text"), str)
+        ):
+            return reply["text"]
+        return ""
+
     async def generate_stream(
+        self,
+        call_id: str,
+        transcript: str,
+        context: Dict[str, Any],
+        options: Dict[str, Any],
+    ) -> AsyncIterator[str]:
+        normal_stream = self._generate_regular_stream(call_id, transcript, context, options)
+        config = (options or {}).get("jev_fast_faq", self._pipeline_defaults.get("jev_fast_faq"))
+        replies = config.get("replies") if isinstance(config, dict) and isinstance(config.get("replies"), dict) else {}
+        candidate = None
+        if isinstance(config, dict) and config.get("search") is True:
+            candidate = search_candidate(transcript, catalog_aliases=config.get("catalog_aliases") is True)
+        if candidate and candidate[0] == "clarify_product":
+            self._pending_tool_calls_by_call[call_id] = []
+            yield "اسم کامل یا نوع محصول رو می‌فرمایید؟"
+            return
+        allowed = None
+        if candidate or (isinstance(config, dict) and (config.get("ask") is True or config.get("farewell") is True)):
+            allowed = self._in_call_tool_schemas(self._compose_options(options), tool_registry)
+        if candidate:
+            if not self._tool_supports_arg(allowed or [], candidate[0], "query"):
+                candidate = None
+        if not candidate and isinstance(config, dict) and config.get("ask") is True:
+            ask_q = ask_candidate(transcript)
+            if ask_q and self._tool_supports_arg(allowed or [], ASK, "question"):
+                candidate = (ASK, ask_q)
+        if not candidate and isinstance(config, dict) and config.get("farewell") is True:
+            if self._is_jev_farewell_candidate(transcript) and self._tool_supports_arg(allowed or [], "hangup_call"):
+                candidate = ("farewell", "")
+        async with aclosing(normal_stream):
+            if not isinstance(config, dict) or not (candidate or (replies and self._is_jev_faq_candidate(transcript))):
+                async for chunk in normal_stream:
+                    yield chunk
+                return
+
+            api_key = self._compose_options(options)["api_key"]
+            cfg_url = config.get("decisions_url") if isinstance(config, dict) else None
+            self._current_jev_decisions_url = (
+                cfg_url.strip() if isinstance(cfg_url, str) and cfg_url.strip() else None
+            )
+            stream_first = asyncio.create_task(anext(normal_stream, None))
+            decision = asyncio.create_task(self._choose_jev_faq(transcript, api_key, replies, candidate))
+            try:
+                await asyncio.wait({stream_first, decision}, return_when=asyncio.FIRST_COMPLETED)
+                if not stream_first.done():
+                    quick_reply = decision.result()
+                    if quick_reply:
+                        stream_first.cancel()
+                        await asyncio.gather(stream_first, return_exceptions=True)
+                        if isinstance(quick_reply, dict):
+                            self._pending_tool_calls_by_call[call_id] = [quick_reply]
+                            logger.info("Pipeline Jev selected a search tool", call_id=call_id, tool=quick_reply["name"])
+                        else:
+                            self._pending_tool_calls_by_call[call_id] = []
+                            logger.info("Pipeline Jev selected a fixed reply", call_id=call_id)
+                            yield quick_reply
+                        return
+                if not decision.done():
+                    decision.cancel()
+                first = await stream_first
+                if first is not None:
+                    yield first
+                    async for chunk in normal_stream:
+                        yield chunk
+            finally:
+                for task in (stream_first, decision):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(stream_first, decision, return_exceptions=True)
+
+    async def _generate_regular_stream(
         self,
         call_id: str,
         transcript: str,
@@ -708,6 +989,7 @@ class OpenAILLMAdapter(LLMComponent):
 
         # Accumulate tool call deltas across chunks
         _tool_call_accum: dict = {}  # index -> {id, name, arguments}
+        markup = _ChatToolMarkupFilter() if merged["strip_tool_call_markup"] else None
 
         try:
             async with self._session.post(url, json=payload, headers=headers, timeout=merged["timeout_sec"]) as response:
@@ -729,6 +1011,8 @@ class OpenAILLMAdapter(LLMComponent):
                         if choices:
                             delta = choices[0].get("delta", {})
                             content = delta.get("content")
+                            if content and markup is not None:
+                                content = markup.feed(content)
                             if content:
                                 yield content
 
@@ -758,6 +1042,11 @@ class OpenAILLMAdapter(LLMComponent):
                                     entry["arguments"] += func["arguments"]
                     except json.JSONDecodeError:
                         continue
+
+            if markup is not None and not _tool_call_accum:
+                farewell = markup.farewell_if_needed(transcript)
+                if farewell:
+                    yield farewell
 
             # Parse accumulated tool calls
             if _tool_call_accum:
@@ -838,6 +1127,9 @@ class OpenAILLMAdapter(LLMComponent):
             "max_tokens": runtime_options.get("max_tokens", self._pipeline_defaults.get("max_tokens")),
             "timeout_sec": float(runtime_options.get("timeout_sec", self._pipeline_defaults.get("timeout_sec", self._default_timeout))),
             "use_realtime": runtime_options.get("use_realtime", self._pipeline_defaults.get("use_realtime", False)),
+            "strip_tool_call_markup": runtime_options.get(
+                "strip_tool_call_markup", self._pipeline_defaults.get("strip_tool_call_markup", False)
+            ) is True,
             "tools": runtime_options.get("tools", self._pipeline_defaults.get("tools", [])),
             "api_version": runtime_options.get(
                 "api_version",
@@ -905,6 +1197,19 @@ class OpenAILLMAdapter(LLMComponent):
 
     def _build_chat_payload(self, transcript: str, context: Dict[str, Any], merged: Dict[str, Any]) -> Dict[str, Any]:
         messages = self._coalesce_messages(transcript, context, merged)
+        if merged["strip_tool_call_markup"]:
+            instruction = (
+                "Use the API's structured tool_calls field for available tools. "
+                "Never print tool names, arguments, or tool-call wrappers in the spoken reply. "
+                "If the hangup tool is unavailable, give a plain spoken goodbye when appropriate."
+            )
+            if messages and messages[0].get("role") == "system" and isinstance(messages[0].get("content"), str):
+                messages = [
+                    {**messages[0], "content": messages[0]["content"] + "\n\n" + instruction},
+                    *messages[1:],
+                ]
+            else:
+                messages = [{"role": "system", "content": instruction}, *messages]
         payload: Dict[str, Any] = {
             "model": merged["chat_model"],
             "messages": messages,
@@ -1006,8 +1311,9 @@ class OpenAITTSAdapter(TTSComponent):
         # OpenAI audio.speech expects a small enum set for model/voice/response_format. We avoid hard-failing
         # on unknown values (to reduce drift with upstream), but we keep "safe fallbacks" + retries for the
         # common case where a pipeline TTS provider is swapped and stale options remain (e.g., Groq model/voice).
+        tts_base_url = str(merged.get("tts_base_url") or merged.get("base_url") or "")
         model = (merged.get("tts_model") or "").strip()
-        if not model or "/" in model:
+        if not model or ("/" in model and (not tts_base_url or "api.openai.com" in tts_base_url)):
             fallback_model = (self._provider_defaults.tts_model or "tts-1").strip()
             logger.warning(
                 "OpenAI TTS model looks invalid for OpenAI; falling back",

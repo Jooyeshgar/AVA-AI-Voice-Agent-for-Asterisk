@@ -26,6 +26,7 @@ from src.audio.resampler import (
 from src.core.session_store import SessionStore
 from src.audio.transports.output import OutputFrame, create_output_transport
 from src.core.models import CallSession, GreetingMediaState, PlaybackRef
+from src.pipelines.live_turn import SpokenPlayback
 from src.config.provider_instances import FULL_AGENT_KINDS_WITH_NATIVE_TTS_GATING
 from src.utils.diagnostic_paths import (
     DEFAULT_DIAGNOSTIC_TAP_DIR,
@@ -45,6 +46,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 logger = structlog.get_logger(__name__)
 
 _JITTER_SENTINEL = object()
+
 
 class ProviderAudioChunk(bytes):
     """Keep provider item identity attached to its queued bytes until wire admission."""
@@ -1427,6 +1429,21 @@ class StreamingPlaybackManager:
                 except Exception:
                     pass
                 continue
+            offset = stream_info.get("converted_output_bytes", 0) + len(processed_chunk)
+            stream_info["converted_output_bytes"] = offset
+            spoken_part = getattr(chunk, "spoken_part", None)
+            if spoken_part is not None:
+                playback = stream_info.get("spoken_playback")
+                if playback is None:
+                    playback = SpokenPlayback(
+                        sent_bytes=stream_info.get("real_tx_bytes", 0),
+                        first_reply_byte=offset - len(processed_chunk),
+                        caller_voice_ended_at=spoken_part.caller_voice_ended_at,
+                    )
+                    stream_info["spoken_playback"] = playback
+                spoken_part.playback = playback
+                spoken_part.converted_source_bytes += len(chunk)
+                spoken_part.output_end = offset
             if stream_info.get('greeting_media_guard'):
                 # Until the first speech write succeeds, fallback needs the
                 # original source bytes rather than a mixture of a converted
@@ -1822,6 +1839,18 @@ class StreamingPlaybackManager:
                     info['last_real_emit_monotonic'] = time.monotonic()
                     info['idle_ticks'] = 0
                     info['real_tx_bytes'] = int(info.get('real_tx_bytes', 0) or 0) + speech_bytes
+                    playback = info.get("spoken_playback")
+                    if playback is not None:
+                        playback.sent_bytes = info["real_tx_bytes"]
+                        if playback.first_reply_byte is not None and playback.sent_bytes > playback.first_reply_byte:
+                            ended_at = playback.caller_voice_ended_at
+                            playback.first_reply_byte = None
+                            if ended_at is not None:
+                                logger.info(
+                                    "Pipeline first answer audio sent",
+                                    call_id=call_id,
+                                    voice_end_to_audio_ms=round(max(0, time.monotonic() - ended_at) * 1000),
+                                )
             except Exception:
                 pass
             if greeting_silence:
