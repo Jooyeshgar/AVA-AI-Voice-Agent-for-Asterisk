@@ -972,9 +972,14 @@ class StreamingPlaybackManager:
             bytes_since_last_upsert = 0
             
             while True:
+                info_check = self.active_streams.get(call_id)
+                if info_check is not None and info_check.get("stop_requested"):
+                    raise asyncio.CancelledError
                 try:
-                    # Wait for audio chunk with timeout
-                    chunk = await asyncio.wait_for(audio_chunks.get(), timeout=fallback_timeout)
+                    # Wait for audio chunk with timeout (use asyncio.timeout on 3.11+
+                    # to avoid asyncio.wait_for swallowing CancelledError when fut.done()).
+                    async with asyncio.timeout(fallback_timeout):
+                        chunk = await audio_chunks.get()
 
                     if isinstance(chunk, _TransportBoundary):
                         await jitter_buffer.put(chunk)
@@ -1032,6 +1037,10 @@ class StreamingPlaybackManager:
                             last_upsert_time = time.time()
                     except Exception:
                         logger.debug("Streaming metrics update failed", call_id=call_id)
+
+                    info_put = self.active_streams.get(call_id)
+                    if info_put is not None and info_put.get("stop_requested"):
+                        raise asyncio.CancelledError
 
                     # Enqueue provider chunk for downstream processing
                     await jitter_buffer.put(chunk)
@@ -1153,8 +1162,7 @@ class StreamingPlaybackManager:
             )
             stream_info = self.active_streams.get(call_id)
             externally_stopped = bool(
-                cancelling
-                and stream_info is not None
+                stream_info is not None
                 and stream_info.get("stop_requested")
             )
             if externally_stopped:
@@ -1846,10 +1854,24 @@ class StreamingPlaybackManager:
                             ended_at = playback.caller_voice_ended_at
                             playback.first_reply_byte = None
                             if ended_at is not None:
+                                latency_ms = round(max(0, time.monotonic() - ended_at) * 1000)
+                                samples = getattr(self, "_voice_to_audio_samples", None)
+                                if samples is None:
+                                    from collections import deque
+                                    samples = deque(maxlen=200)
+                                    self._voice_to_audio_samples = samples
+                                samples.append(latency_ms)
+                                ordered = sorted(samples)
+                                p50_ms = ordered[len(ordered) // 2]
+                                p95_idx = min(len(ordered) - 1, max(0, int(round(0.95 * (len(ordered) - 1)))))
+                                p95_ms = ordered[p95_idx]
                                 logger.info(
                                     "Pipeline first answer audio sent",
                                     call_id=call_id,
-                                    voice_end_to_audio_ms=round(max(0, time.monotonic() - ended_at) * 1000),
+                                    voice_end_to_audio_ms=latency_ms,
+                                    voice_end_to_audio_p50_ms=p50_ms,
+                                    voice_end_to_audio_p95_ms=p95_ms,
+                                    voice_end_to_audio_samples=len(ordered),
                                 )
             except Exception:
                 pass

@@ -115,3 +115,88 @@ def speech_text(text: str) -> str:
 
     # Iranian 11-digit numbers, including 09 mobiles, with optional separators.
     return re.sub(r"(?<![\w+])(?:[0۰٠](?:[\d]-?){9}\d)(?![\w-])", say_phone, text)
+
+
+_PERSIAN_NUMBER_TAIL_RE = re.compile(
+    r"(?:^|\s)(?:"
+    r"صفر|یک|یه|دو|سه|چهار|پنج|شش|شیش|هفت|هشت|نه|ده|"
+    r"یازده|دوازده|سیزده|چهارده|پانزده|پونزده|شانزده|شونزده|هفده|هجده|نوزده|"
+    r"بیست|سی|چهل|پنجاه|شصت|هفتاد|هشتاد|نود|"
+    r"صد|دویست|سیصد|چهارصد|پانصد|پونصد|ششصد|هفتصد|هشتصد|نهصد|"
+    r"هزار|میلیون|میلیارد|تومان|تومن|ریال"
+    r")$"
+)
+
+
+class AcousticBargeClassifier:
+    """Distinguishes short, low-energy listener backchannels from true barge-ins."""
+
+    def __init__(
+        self,
+        *,
+        soft_min_ms: int = 320,
+        assertive_rms: int = 950,
+        assertive_peak_rms: int = 1500,
+        backchannel_max_ms: int = 480,
+        sustained_barge_ms: int = 520,
+        hangover_ms: int = 120,
+    ) -> None:
+        self.soft_min_ms = soft_min_ms
+        self.assertive_rms = assertive_rms
+        self.assertive_peak_rms = assertive_peak_rms
+        self.backchannel_max_ms = backchannel_max_ms
+        self.sustained_barge_ms = sustained_barge_ms
+        self.hangover_ms = hangover_ms
+        self.reset()
+
+    def reset(self) -> None:
+        self.voiced_ms = 0
+        self.rms_sum = 0
+        self.frame_count = 0
+        self.peak_rms = 0
+        self.gap_ms = 0
+
+    def feed(self, is_speech: bool, rms: int, frame_ms: int) -> str:
+        """Return 'barge_in', 'backchannel_ignored', or 'none'."""
+        if is_speech:
+            self.gap_ms = 0
+            self.voiced_ms += frame_ms
+            self.rms_sum += max(0, int(rms))
+            self.frame_count += 1
+            if rms > self.peak_rms:
+                self.peak_rms = rms
+            mean_rms = self.rms_sum / max(1, self.frame_count)
+            if self.voiced_ms >= self.soft_min_ms and (
+                mean_rms >= self.assertive_rms or self.peak_rms >= self.assertive_peak_rms
+            ):
+                return "barge_in"
+            if self.voiced_ms >= self.sustained_barge_ms:
+                return "barge_in"
+            return "none"
+
+        if self.voiced_ms > 0:
+            self.gap_ms += frame_ms
+            if self.gap_ms > self.hangover_ms:
+                mean_rms = self.rms_sum / max(1, self.frame_count)
+                is_backchannel = (
+                    160 <= self.voiced_ms <= self.backchannel_max_ms
+                    and mean_rms < self.assertive_rms
+                    and self.peak_rms < self.assertive_peak_rms
+                )
+                self.reset()
+                return "backchannel_ignored" if is_backchannel else "none"
+        return "none"
+
+
+def should_split_first_clause(buf: str) -> int | None:
+    """Split a long first Persian clause at a comma/semicolon for lower TTS TTFA."""
+    if not buf:
+        return None
+    for match in re.finditer(r"[،؛]\s+", buf):
+        raw_left = buf[: match.start()].strip()
+        if len(raw_left) < 32 or len(raw_left.split()) < 5:
+            continue
+        if _PERSIAN_NUMBER_TAIL_RE.search(normalize(raw_left)):
+            continue
+        return match.end()
+    return None

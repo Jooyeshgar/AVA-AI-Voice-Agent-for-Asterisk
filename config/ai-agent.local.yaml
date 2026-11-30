@@ -173,7 +173,7 @@ pipelines:
     options:
       stt:
         api_key: not-needed
-        stt_base_url: http://127.0.0.1:8880/gemini-stt/v1/audio/transcriptions?input_profile=quiet_telephone&end_sil_sec=1.10
+        stt_base_url: http://127.0.0.1:8880/gemini-stt/v1/audio/transcriptions?input_profile=quiet_telephone&end_sil_sec=1.10&turn_detection=smart
         telephone_live_turns: true
         streaming: false
         chunk_ms: 80

@@ -139,3 +139,135 @@ def test_early_ack_finishes_started_spoken_cue_cleanly_on_graceful_stop():
         assert all(x not in typing_frames for x in items)
 
     asyncio.run(run())
+
+
+def test_acoustic_barge_classifier_backchannel_vs_barge_in():
+    from src.pipelines.live_turn import AcousticBargeClassifier
+
+    cls = AcousticBargeClassifier()
+    # Soft short backchannel: 380ms at 650 RMS, then >120ms silence -> ignored!
+    for _ in range(19):  # 380ms
+        assert cls.feed(True, 650, 20) == "none"
+    for _ in range(6):   # 120ms (within hangover)
+        assert cls.feed(False, 100, 20) == "none"
+    assert cls.feed(False, 100, 20) == "backchannel_ignored"
+
+    # Assertive barge-in: 320ms at 1200 RMS -> immediate barge_in!
+    cls.reset()
+    decisions = [cls.feed(True, 1200, 20) for _ in range(16)]
+    assert decisions[-1] == "barge_in"
+
+    # Sustained quiet speech: >=520ms at 600 RMS -> barge_in!
+    cls.reset()
+    for _ in range(25):  # 500ms
+        assert cls.feed(True, 600, 20) == "none"
+    assert cls.feed(True, 600, 20) == "barge_in"
+
+    # Syllable gap hangover <=120ms preserves voiced accumulation cleanly
+    cls.reset()
+    for _ in range(13):  # 260ms assertive
+        assert cls.feed(True, 1100, 20) == "none"
+    for _ in range(5):   # 100ms silent consonant gap
+        assert cls.feed(False, 120, 20) == "none"
+    for _ in range(2):   # +40ms (300ms total voiced)
+        assert cls.feed(True, 1100, 20) == "none"
+    assert cls.feed(True, 1100, 20) == "barge_in"
+
+
+def test_should_split_first_clause_persian_boundaries():
+    from src.pipelines.live_turn import should_split_first_clause
+
+    text_long = "برای پیدا کردن تأمین‌کننده کلسیم کلراید، می‌تونید با کارشناسان ما تماس بگیرید."
+    split_idx = should_split_first_clause(text_long)
+    assert split_idx is not None
+    assert text_long[:split_idx].strip() == "برای پیدا کردن تأمین‌کننده کلسیم کلراید،"
+
+    # Short opening comma skipped; second long comma used if present
+    short_comma = "بله حتماً، شرکت ما آماده همکاری است."
+    assert should_split_first_clause(short_comma) is None
+
+    # Never split mid-phone-number or mid-price
+    phone_pause = "شماره تماس کارشناسان جویشگر صفر سی و یک، سی و دو، دوازده است."
+    assert should_split_first_clause(phone_pause) is None
+    price_pause = "قیمت درج شده برای این محصول بیست میلیون، پانصد هزار تومنه."
+    assert should_split_first_clause(price_pause) is None
+
+
+def test_should_split_first_clause_skips_short_zwnj_opener():
+    from src.pipelines.live_turn import should_split_first_clause
+
+    # ZWNJ inside 'ال‌ای‌دی' must not inflate word count to split short openers.
+    assert should_split_first_clause("برای پروژکتور ال‌ای‌دی، صنایع روشنایی شهاب لایت در تهران فعاله.") is None
+    assert should_split_first_clause("بله حتماً، شرکت توسعه تجارت شیمی آرسس در اصفهان فعاله.") is None
+
+
+async def test_streaming_playback_stop_does_not_hang_on_prefilled_queue_cancel():
+    import asyncio
+    import random
+    import time
+    from src.core.models import CallSession
+    from src.core.session_store import SessionStore
+    from src.core.streaming_playback_manager import StreamingPlaybackManager
+
+    class FakeAudioSocket:
+        async def send_audio(self, conn_id, payload, **kw):
+            await asyncio.sleep(0)
+            return True
+
+    rng = random.Random(20261130)
+    for i in range(60):
+        call_id = f"race-{i}"
+        store = SessionStore()
+        session = CallSession(call_id=call_id, caller_channel_id=call_id)
+        session.audiosocket_conn_id = "conn1"
+        await store.upsert_call(session)
+        spm = StreamingPlaybackManager(
+            session_store=store,
+            ari_client=None,
+            audiosocket_server=FakeAudioSocket(),
+            audio_transport="audiosocket",
+            streaming_config={
+                "sample_rate": 8000,
+                "jitter_buffer_ms": 950,
+                "min_start_ms": 60,
+                "low_watermark_ms": 80,
+                "continuous_stream": True,
+                "chunk_size_ms": 20,
+                "provider_grace_ms": 0,
+            },
+        )
+        q = asyncio.Queue(maxsize=256)
+        sid = await spm.start_streaming_playback(
+            call_id,
+            q,
+            playback_type="pipeline-tts-farewell",
+            source_encoding="mulaw",
+            source_sample_rate=8000,
+        )
+        assert sid
+        for _ in range(224):
+            await q.put(b"\xff" * 160)
+        await q.put(None)
+
+        drain_task = asyncio.create_task(spm.stop_streaming_playback(call_id, drain=True))
+        await asyncio.sleep(rng.uniform(0.001, 0.06))
+
+        stream_info = spm.active_streams.get(call_id)
+        streaming_task = stream_info.get("streaming_task") if stream_info else None
+
+        t0 = time.monotonic()
+        await spm.stop_streaming_playback(call_id)
+        stop_elapsed = time.monotonic() - t0
+        assert stop_elapsed < 0.5, f"iter {i}: stop_streaming_playback took {stop_elapsed:.3f}s"
+        if streaming_task is not None:
+            assert streaming_task.done(), f"iter {i}: streaming_task still pending after stop"
+
+        drain_outcome = None
+        try:
+            await asyncio.wait_for(drain_task, timeout=0.5)
+            raise AssertionError(f"iter {i}: drain_task returned normally instead of CancelledError")
+        except asyncio.CancelledError:
+            drain_outcome = "cancelled"
+        except asyncio.TimeoutError as exc:
+            raise AssertionError(f"iter {i}: drain_task hung after stop") from exc
+        assert drain_outcome == "cancelled"

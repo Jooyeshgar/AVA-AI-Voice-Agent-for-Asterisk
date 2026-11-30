@@ -350,6 +350,15 @@ class PipelineOrchestrator:
             for component in (entry.stt, entry.llm, entry.tts)
         )
 
+    def _is_base_local_disabled(self) -> bool:
+        providers = getattr(self.config, "providers", {}) or {}
+        raw_local = providers.get("local")
+        if isinstance(raw_local, dict):
+            return raw_local.get("enabled") is False
+        if raw_local is not None and hasattr(raw_local, "enabled"):
+            return getattr(raw_local, "enabled", True) is False
+        return False
+
     async def refresh_unhealthy_local_pipelines(self) -> int:
         """Retry startup connectivity checks for valid local-component pipelines.
 
@@ -359,6 +368,9 @@ class PipelineOrchestrator:
         are still unhealthy after the refresh.
         """
         if not self._started:
+            return 0
+
+        if self._is_base_local_disabled():
             return 0
 
         pipelines = getattr(self.config, "pipelines", {}) or {}
@@ -2239,7 +2251,18 @@ class PipelineOrchestrator:
         """
         failures = []
         options_map = entry.options or {}
-        
+        local_disabled = self._is_base_local_disabled()
+        stt_log_fail = (
+            logger.debug
+            if (local_disabled and str(entry.stt or "").startswith("local_"))
+            else logger.error
+        )
+        tts_log_fail = (
+            logger.debug
+            if (local_disabled and str(entry.tts or "").startswith("local_"))
+            else logger.error
+        )
+
         # Validate STT
         try:
             stt_options = dict(options_map.get("stt", {}))
@@ -2252,7 +2275,7 @@ class PipelineOrchestrator:
                     "error": result.get("error"),
                     "details": result.get("details", {}),
                 })
-                logger.error(
+                stt_log_fail(
                     "Pipeline STT validation FAILED",
                     pipeline=pipeline_name,
                     component_key=entry.stt,
@@ -2318,7 +2341,7 @@ class PipelineOrchestrator:
                     "error": result.get("error"),
                     "details": result.get("details", {}),
                 })
-                logger.error(
+                tts_log_fail(
                     "Pipeline TTS validation FAILED",
                     pipeline=pipeline_name,
                     component_key=entry.tts,

@@ -6,7 +6,7 @@ SUPPLIERS = "mcp_jooyeshgar_search_suppliers"
 FAQS = "mcp_jooyeshgar_search_faqs"
 ASK = "jooyeshgar_ask"
 _MARKS = str.maketrans("يكى", "یکی")
-_PRODUCT_END = r"(?:دارید|دارین|دارینش|داری|موجوده|موجود هست|پیدا میشه|پیدا می شه|می خوام|میخوام|می خواهم|میخواهم)"
+_PRODUCT_END = r"(?:موجود\s+(?:دارید|دارین|داری|هست|هستش|دارینش)|داریدش|دارید|دارین|دارینش|داری|موجوده|موجود هست|هستش|پیدا میشه|پیدا می شه|می خوام|میخوام|می خواهم|میخواهم|می خواستم|میخواستم|لازم دارم|نیاز دارم|احتیاج دارم)"
 _SUPPLIER = r"(?:ت[اأ]مین کننده|فروشنده)(?:\s+(?:برای|ی|ای))?"
 _BROAD_PRODUCTS = {"محصول", "کالا", "کلسیم", "دستگاه", "قطعه", "مواد صنعتی", "مواد شیمیایی"}
 _RESULT_WORDS = {"اولی": 0, "دومی": 1, "سومی": 2, "اول": 0, "دوم": 1, "سوم": 2, "یک": 0, "دو": 1, "سه": 2,
@@ -22,7 +22,26 @@ _PRODUCT_ALIASES = {
     "کسیم کد رایت": "کلسیم کلراید",
     "کلسیم کد رایت": "کلسیم کلراید",
     "کاترا که": "کتراک",
+    "کاترا ک": "کتراک",
     "کاتراک": "کتراک",
+    "کات راک": "کتراک",
+    "کت راک": "کتراک",
+    "قفلشو": "قفل شو",
+}
+_BILINGUAL_TECH_ALIASES = {
+    "ال ای دی": "led",
+    "الیدی": "led",
+    "پی وی سی": "pvc",
+    "اس ام دی": "smd",
+    "یو پی اس": "ups",
+    "سی ان سی": "cnc",
+    "اچ دی پی ای": "hdpe",
+    "پی ال سی": "plc",
+    "یو وی": "uv",
+    "دی سی": "dc",
+    "ای سی": "ac",
+    "فنیرسی": "fnirsi",
+    "فینیرسی": "fnirsi",
 }
 _AMBIGUOUS_PRODUCTS = {"کلراید", "کلرید", "نیترات", "سولفات"}
 
@@ -48,28 +67,46 @@ def search_candidate(
     if not transcript or len(transcript) > 135 or "\n" in transcript or _UNSAFE.search(transcript):
         return None
     text = normalize(transcript)
-    if len(text.split()) > 18 or any(c.isdigit() for c in text):
+    text = re.sub(r"(?:\s+(?:آیا|یا\s+نه))+$", "", text)
+    if len(text.split()) > 18 or re.search(r"[0-9۰-۹٠-٩]{3,}", text):
         return None
     if re.search(r"\b(?:و|یا|اما|ولی|قیمت|شماره|ایمیل|موبایل|خداحافظ|تماس|چند|کدوم|کدام)\b", text):
         return None
-    text = re.sub(r"^(?:سلام\s+|ببخشید\s+|لطفا\s+|آیا\s+)+|\s+لطفا$", "", text)
+    text = re.sub(
+        r"^(?:(?:سلام|ببخشید|لطفا|آیا|آهان|اها|خیلی\s+هم\s+عالی|عالی|ممنون|مرسی|باشه|خب|خیلی\s+(?:خب|خوب)|ببینم|می\s+خواستم\s+ببینم|می\s+خواستم\s+بپرسم|نه\s+ببین|ببینید|ببین|عرضم\s+به\s+حضورتون|حقیقتش|راستش|من)\s+)+|\s+لطفا$",
+        "",
+        text,
+    )
+    text = re.sub(
+        r"^(?:(?:محصولات|کالاهای|اجناس)\s+(?:مرتبط\s+با|در\s+مورد|راجع\s+به)|(?:مرتبط\s+با|در\s+مورد|راجع\s+به))\s+",
+        "",
+        text,
+    )
+    text = re.sub(r"^(?:اسم(?:ش)?\s+)?(?:محصول|کالا|جنس)\s+", "", text)
     if re.search(r"^(?:چطور|چجوری|چگونه|چه طوری|روش)\b", text) and re.search(
-        r"ثبت نام|نام نویسی|ثبت محصول|عضویت|پیگیری سفارش|ثبت سفارش|ایجاد حساب|درج محصول", text
+        r"ثبت نام|نام نویسی|ثبت محصول|عضویت|پیگیری سفارش|ثبت سفارش|ایجاد حساب|درج محصول|خرید کنم|سفارش بدم|آگهی بذارم|آگهی بزارم", text
     ):
         return FAQS, transcript.strip()
-    text = re.sub(r"^(?:شما|توی جویشگر|در جویشگر)\s+", "", text)
+    text = re.sub(r"^(?:شما|توی جویشگر|در جویشگر|تو جویشگر|توی سایت|تو سایت|اینجا)\s+", "", text)
+    if "در جویشگر" not in text and "توی جویشگر" not in text:
+        text = re.sub(r"^(?:فروش|تولید|واردات|پخش)\s+", "", text)
     patterns = (
-        rf"^{_SUPPLIER}\s+(?P<product>.+?)(?:\s+رو)?\s+(?:{_PRODUCT_END}|پیدا کن(?:ید)?|معرفی کن(?:ید)?|بهم بگو(?:یید)?)$",
-        rf"^(?:به\s+)?دنبال\s+(?:{_SUPPLIER}\s+)?(?P<product>.+?)\s+هستم$",
-        rf"^(?P<product>.+?)(?:\s+(?:رو|چی|چیا|چه\s+مدلی|چه\s+نوعی))?\s+{_PRODUCT_END}$",
+        rf"^{_SUPPLIER}\s+(?P<product>.+?)(?:\s+رو)?\s+(?:{_PRODUCT_END}|پیدا کن(?:ید)?|معرفی کن(?:ید)?|بهم بگو(?:یید)?|کیه|کیست|کی هست)$",
+        rf"^(?:به\s+)?دنبال\s+(?:{_SUPPLIER}\s+)?(?P<product>.+?)\s+(?:هستم|می\s*گردم|میگردم)$",
+        rf"^(?P<product>.+?)(?:\s+(?:رو|چی|چیا|چه\s+مدلی|چه\s+نوعی|هم))?\s+{_PRODUCT_END}(?:\s+(?:شما|الان))?$",
+        r"^(?P<product>.+?)\s+(?:چی|چطور)$",
+        r"^(?P<product>.+?)(?:\s+رو)?\s+کی\s+(?:می\s*فروشه|داره)$",
+        r"^کی\s+(?P<product>.+?)(?:\s+رو)?\s+(?:می\s*فروشه|داره)$",
+        r"^(?:نه\s+)?(?:ببخشید\s+)?منظورم\s+(?P<product>.+?)(?:\s+(?:بود|هست|است))?$",
     )
-    for pattern in patterns:
+    for idx_pat, pattern in enumerate(patterns):
         match = re.fullmatch(pattern, text)
         if not match:
             continue
         product = match["product"].strip()
-        if not 1 <= len(product.split()) <= 7 or re.search(
-            r"^(?:این|اون|آن|همون|همین|چی|چیزی|یه|یک)(?:\s|$)|\b(?:را|رو|من|دنبال)\b", product
+        min_words = 2 if idx_pat == 3 else 1
+        if not min_words <= len(product.split()) <= 7 or re.search(
+            r"^(?:این|اون|آن|همون|همین|چی|چیزی|یه|یک|نبود|نیست|شما|ممنون)(?:\s|$)|\b(?:را|رو|من|دنبال)\b", product
         ):
             return None
         if catalog_aliases:
@@ -129,6 +166,8 @@ def result_answer(
     def product_tokens(text: str) -> set[str]:
         text = normalize(text)
         for alias, canonical in _PRODUCT_ALIASES.items():
+            text = re.sub(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", canonical, text)
+        for alias, canonical in _BILINGUAL_TECH_ALIASES.items():
             text = re.sub(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", canonical, text)
         return set(text.split())
 

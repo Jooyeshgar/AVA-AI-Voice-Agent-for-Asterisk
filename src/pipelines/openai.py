@@ -172,6 +172,7 @@ class OpenAISTTAdapter(STTComponent):
         self._session_factory = session_factory
         self._session: Optional[aiohttp.ClientSession] = None
         self._default_timeout = float(self._pipeline_defaults.get("request_timeout_sec", provider_config.response_timeout_sec))
+        self._last_partial_by_call: Dict[str, str] = {}
 
     async def start(self) -> None:
         logger.debug(
@@ -189,7 +190,11 @@ class OpenAISTTAdapter(STTComponent):
         await self._ensure_session()
 
     async def close_call(self, call_id: str) -> None:
+        self._last_partial_by_call.pop(call_id, None)
         return
+
+    def pop_partial(self, call_id: str) -> str:
+        return self._last_partial_by_call.pop(call_id, "")
 
     async def validate_connectivity(self, options: Dict[str, Any]) -> Dict[str, Any]:
         # The base validator expects URLs/credentials in the options dict. For OpenAI modular providers
@@ -348,7 +353,18 @@ class OpenAISTTAdapter(STTComponent):
         if status >= 400:
             raise RuntimeError(f"OpenAI STT request failed (status {status}): {(body_text or '')[:256]}")
 
-        transcript = self._parse_transcript(body, response_format=merged.get("response_format") or "json")
+        resp_fmt = (merged.get("response_format") or "json").lower()
+        transcript = self._parse_transcript(body, response_format=resp_fmt)
+        if transcript:
+            self._last_partial_by_call.pop(call_id, None)
+        elif resp_fmt == "json":
+            try:
+                payload_json = json.loads(body.decode("utf-8"))
+                partial = payload_json.get("partial") if isinstance(payload_json, dict) else None
+                if isinstance(partial, str) and partial.strip():
+                    self._last_partial_by_call[call_id] = partial.strip()
+            except Exception:
+                pass
         logger.info(
             "OpenAI STT transcript received",
             call_id=call_id,
@@ -745,15 +761,16 @@ class OpenAILLMAdapter(LLMComponent):
             return False
         if re.search(r"فروشنده|قیمت|ایمیل|موبایل|ثبت.?نام|خداحافظ|https?://|@", text):
             return False
-        if "شماره" in text and not re.search(r"شماره\s*(?:تماس|پشتیبانی|شرکت|مجموعه|جویشگر)", text):
+        if "شماره" in text and not re.search(r"شماره\s*(?:تماس|تلفن|پشتیبانی|شرکت|مجموعه|جویشگر)", text):
             return False
-        if len(text.split()) <= 4 and re.fullmatch(
-            r"(?:سلام|الو|وقت بخیر|خسته نباشید|روز بخیر|سلام وقت بخیر|سلام خسته نباشید|سلام روز بخیر|الو سلام)",
+        if len(text.split()) <= 6 and re.fullmatch(
+            r"(?:(?:ببخشید\s+)?(?:سلام|الو)(?:\s+(?:سلام|الو|علیکم|وقت(?:تون)?\s+بخیر|خسته\s+نباشید|روز\s+بخیر))?|"
+            r"وقت(?:تون)?\s+بخیر|خسته\s+نباشید|روز\s+بخیر)",
             text,
         ):
             return True
         return bool(re.search(
-            r"جویشگر|اسم.{0,20}(?:شرکت|مجموعه)|اسمتون|با کجا تماس|شما چیکار|شماره\s*(?:تماس|پشتیبانی|شرکت|مجموعه)|تلفن\s*(?:تماس|پشتیبانی|شرکت|مجموعه)|آدرس\s*سایت|وب.?سایت|سایتتون",
+            r"جویشگر|اسم.{0,20}(?:شرکت|مجموعه)|اسمتون|با کجا تماس|شما چیکار|شماره\s*(?:تماس|تلفن|پشتیبانی|شرکت|مجموعه)|تلفن\s*(?:تماس|پشتیبانی|شرکت|مجموعه|تون)|آدرس\s*سایت|وب.?سایت|سایتتون",
             text,
         ))
 
@@ -765,7 +782,7 @@ class OpenAILLMAdapter(LLMComponent):
         if "?" in text or "؟" in text:
             return False
         return bool(re.search(
-            r"خداحافظ|خدانگهدار|مزاحم\s*نمی\s*شم|کاری\s*ندارم|سوالی\s*ندارم|امری\s*نیست|همین\s*بود|زحمت\s*کشیدید|لطف\s*کردید|روز\s*خوش|فعلا",
+            r"خدا\s*حافظ|خدافظ|خدا\s*نگه\s*دار|مزاحم\s*نمی\s*شم|کاری\s*ندارم|سوالی\s*ندارم|امری\s*نیست|همین\s*بود|زحمت\s*کشیدید|لطف\s*کردید|روز\s*خوش|فعلا",
             text,
         ))
 
@@ -803,10 +820,10 @@ class OpenAILLMAdapter(LLMComponent):
             "company_name": "Only asks for the name of the business they just called (the service is Jooyeshgar).",
             "about_jooyeshgar": "Only asks what Jooyeshgar is or what Jooyeshgar does in general.",
             "contact_info": "Only asks for Jooyeshgar's own phone number, support contact number, or website address.",
-            "supplier": "The caller is asking whether a product is available, what types of a product you have, or wants a supplier/seller for a product (even with minor Persian speech-to-text typos).",
+            "supplier": "The caller is asking whether a product is available, what types of a product you have, correcting a product name they meant, or wants a supplier/seller for a product (even short technical/industrial names like کتراک or کانکتور, or with minor Persian speech-to-text typos).",
             "faq": "The caller only asks how to do something on Jooyeshgar, such as registering an account or listing a product.",
             "farewell": "The caller is clearly ending the call or saying goodbye, with no remaining question or request.",
-            "other": "Any other or mixed intent, such as exact stock or price, seller phone number, account-specific help, incomplete speech, or unrelated speech.",
+            "other": "Any other or mixed intent, such as exact stock or price, seller phone number, account-specific help, pure greeting with no product request, or broken fragment with no product.",
         }
         if candidate and candidate[0] == ASK:
             criteria["ask"] = "The caller asks about Jooyeshgar services, membership, pricing/plans, buy offers, or selling on Jooyeshgar."
@@ -845,7 +862,7 @@ class OpenAILLMAdapter(LLMComponent):
             return ""
         if candidate:
             tool, query = candidate
-            if (tool, choice) in ((SUPPLIERS, "supplier"), (FAQS, "faq")) and probability >= 0.75:
+            if (tool, choice) in ((SUPPLIERS, "supplier"), (FAQS, "faq")) and probability >= 0.50:
                 return {
                     "id": f"call_{uuid.uuid4().hex}", "name": tool,
                     "parameters": {"query": query}, "type": "function",
@@ -867,7 +884,7 @@ class OpenAILLMAdapter(LLMComponent):
         reply = replies.get(choice) if isinstance(replies, dict) else None
         if (
             choice in ("company_name", "about_jooyeshgar", "contact_info", "greeting")
-            and probability >= 0.85
+            and probability >= 0.78
             and isinstance(reply, dict)
             and isinstance(reply.get("text"), str)
         ):
