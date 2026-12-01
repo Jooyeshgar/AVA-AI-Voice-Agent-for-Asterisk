@@ -1,5 +1,6 @@
 """Playback accounting and short spoken commands for a live pipeline call."""
 
+import audioop
 from dataclasses import dataclass
 import re
 
@@ -69,7 +70,9 @@ def spoken_command(text: str) -> str | None:
         return "pause"
     if re.fullmatch(
         r"(?:تکرار کن(?:ید)?|دوباره(?: بگو| بگید)?|(?:یه|یک) بار دیگه(?: بگو| بگید)?|چی گفتی|چی گفتید|چی فرمودید|"
-        r"نشنیدم|متوجه نشدم|قیمت(?:ش)? رو (?:دوباره بگو(?:یید)?|یه بار دیگه(?: بگو| بگید)?))",
+        r"نشنیدم|متوجه نشدم|قیمت(?:ش)? (?:رو|را) (?:دوباره بگو(?:یید)?|یه بار دیگه(?: بگو| بگید)?)|"
+        r"(?:شماره(?:ش)?|شماره (?:تماس|تلفن)|تلفن) (?:(?:رو|را) )?"
+        r"(?:دوباره|یه بار دیگه|یک بار دیگه) (?:بگو|بگید|بگویید))",
         text,
     ):
         return "repeat"
@@ -93,6 +96,57 @@ def repeat_price(text: str) -> str:
     return " ".join(part for part in parts if re.search(r"قیمت|تومن|تومان|ریال", part))
 
 
+_PHONE_NUMBER_RE = re.compile(r"(?<![\w+])[0۰٠](?:[0-9۰-۹٠-٩]-?){9}[0-9۰-۹٠-٩](?![\w-])")
+
+
+def repeat_phone(text: str) -> str:
+    clauses = re.split(r"(?<=[.!?؟؛])\s+", text.strip())
+    for clause in reversed(clauses):
+        number = _PHONE_NUMBER_RE.search(clause)
+        if number:
+            return f"شماره اینه: {number[0]}."
+        if re.search(r"شماره|تلفن", clause) and re.search(r"\bصفر(?:[،,]\s*|\s+)", clause):
+            return re.split(r"\s+یا\s+(?=به|از|سایت)", clause, maxsplit=1)[0].rstrip(".") + "."
+    return ""
+
+
+def repeat_reply(request: str, heard: str, pending: str) -> str:
+    normalized = normalize(request)
+    if normalized.startswith("قیمت"):
+        return repeat_price(heard) or repeat_price(pending)
+    if normalized.startswith(("شماره", "تلفن")):
+        return repeat_phone(heard) or repeat_phone(pending)
+    if heard:
+        last = re.split(r"(?<=[.!?؟؛])\s+", heard.strip())[-1]
+        phone = repeat_phone(last)
+        if phone:
+            return phone
+        if re.search(r"\b(?:تومن|تومان|ریال)(?:ه|یه)?\b", last):
+            return last
+    return heard or pending
+
+
+def keyboard_wait_pcm(pcm: bytes, sample_rate: int) -> bytes:
+    """Shape the source keyboard recording into quiet bursts with gaps."""
+    frame_bytes = max(1, sample_rate // 50) * 2
+    cadence = ((22, 30), (29, 38), (19, 34))
+    output = bytearray()
+    position = 0
+    burst_index = 0
+    quiet = audioop.mul(pcm, 2, 0.55)
+    while position < len(quiet):
+        length, gap = cadence[burst_index % len(cadence)]
+        burst = quiet[position:position + length * frame_bytes]
+        if len(burst) >= 2 * frame_bytes:
+            burst = (audioop.mul(burst[:frame_bytes], 2, 0.4) + burst[frame_bytes:-frame_bytes]
+                     + audioop.mul(burst[-frame_bytes:], 2, 0.4))
+        output.extend(burst)
+        output.extend(bytes(gap * frame_bytes))
+        position += length * frame_bytes
+        burst_index += 1
+    return bytes(output)
+
+
 def recovery_due(
     now: float, *, last_voice: float, last_barge: float, stt_started: float | None,
 ) -> bool:
@@ -114,7 +168,7 @@ def speech_text(text: str) -> str:
         return "، ".join(spoken[int(c)] for c in match[0].translate(to_latin).replace("-", ""))
 
     # Iranian 11-digit numbers, including 09 mobiles, with optional separators.
-    return re.sub(r"(?<![\w+])(?:[0۰٠](?:[\d]-?){9}\d)(?![\w-])", say_phone, text)
+    return _PHONE_NUMBER_RE.sub(say_phone, text)
 
 
 _PERSIAN_NUMBER_TAIL_RE = re.compile(
@@ -151,24 +205,26 @@ class AcousticBargeClassifier:
 
     def reset(self) -> None:
         self.voiced_ms = 0
-        self.rms_sum = 0
-        self.frame_count = 0
-        self.peak_rms = 0
+        self.rms_time_sum = 0
+        self.loud_voiced_ms = 0
         self.gap_ms = 0
+
+    def _is_assertive(self) -> bool:
+        return (
+            self.loud_voiced_ms >= 40
+            or self.rms_time_sum >= self.assertive_rms * self.voiced_ms
+        )
 
     def feed(self, is_speech: bool, rms: int, frame_ms: int) -> str:
         """Return 'barge_in', 'backchannel_ignored', or 'none'."""
         if is_speech:
             self.gap_ms = 0
             self.voiced_ms += frame_ms
-            self.rms_sum += max(0, int(rms))
-            self.frame_count += 1
-            if rms > self.peak_rms:
-                self.peak_rms = rms
-            mean_rms = self.rms_sum / max(1, self.frame_count)
-            if self.voiced_ms >= self.soft_min_ms and (
-                mean_rms >= self.assertive_rms or self.peak_rms >= self.assertive_peak_rms
-            ):
+            # A single click must not make an otherwise quiet backchannel assertive.
+            self.rms_time_sum += min(max(0, rms), self.assertive_peak_rms * 1.5) * frame_ms
+            if rms >= self.assertive_peak_rms:
+                self.loud_voiced_ms += frame_ms
+            if self.voiced_ms >= self.soft_min_ms and self._is_assertive():
                 return "barge_in"
             if self.voiced_ms >= self.sustained_barge_ms:
                 return "barge_in"
@@ -177,11 +233,9 @@ class AcousticBargeClassifier:
         if self.voiced_ms > 0:
             self.gap_ms += frame_ms
             if self.gap_ms > self.hangover_ms:
-                mean_rms = self.rms_sum / max(1, self.frame_count)
                 is_backchannel = (
                     160 <= self.voiced_ms <= self.backchannel_max_ms
-                    and mean_rms < self.assertive_rms
-                    and self.peak_rms < self.assertive_peak_rms
+                    and not self._is_assertive()
                 )
                 self.reset()
                 return "backchannel_ignored" if is_backchannel else "none"

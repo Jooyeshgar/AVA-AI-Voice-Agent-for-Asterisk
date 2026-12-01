@@ -1,7 +1,22 @@
 import asyncio
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
 from src.pipelines.jev_routes import ASK, FAQS, SUPPLIERS, ask_candidate, followup_reply, result_answer, search_candidate
-from src.config import OpenAIProviderConfig, load_config
+from src.config import AppConfig, OpenAIProviderConfig
 from src.pipelines.openai import OpenAILLMAdapter
+
+
+@pytest.fixture
+def app_config():
+    return AppConfig(
+        default_provider="openai",
+        providers={"openai": {"api_key": "test-key"}},
+        asterisk={"host": "127.0.0.1", "username": "ari", "password": "test"},
+        llm={"initial_greeting": "سلام", "prompt": "به فارسی جواب بده."},
+        audio_transport="audiosocket",
+        downstream_mode="stream",
+    )
 
 
 def test_product_phrase_and_faq_are_extracted_conservatively():
@@ -57,10 +72,9 @@ def test_faq_template_needs_an_exact_question_and_plain_answer():
     assert result_answer(FAQS,query,data) == ("از گزینه ثبت‌نام در صفحه اصلی استفاده کنید.",())
 
 
-def test_jev_search_carries_one_authorized_native_tool_call():
+def test_jev_search_carries_one_authorized_native_tool_call(app_config):
     async def check():
-        cfg=load_config("/app/config/ai-agent.yaml")
-        adapter=OpenAILLMAdapter("openai_llm",cfg,OpenAIProviderConfig(**cfg.providers["openai_llm"]),
+        adapter=OpenAILLMAdapter("openai_llm", app_config, OpenAIProviderConfig(api_key="test-key"),
             {"jev_fast_faq":{"search":True,"replies":{}}})
         async def normal(*_):
             await asyncio.sleep(.030)
@@ -84,7 +98,7 @@ def test_jev_search_carries_one_authorized_native_tool_call():
     asyncio.run(check())
 
 
-def test_ask_candidate_and_jev_farewell_and_contact_routes():
+def test_ask_candidate_and_jev_farewell_and_contact_routes(app_config):
     assert ask_candidate("شرایط عضویت در جویشگر چیه؟") == "شرایط عضویت در جویشگر چیه؟"
     assert ask_candidate("خداحافظ") is None
     assert OpenAILLMAdapter._is_jev_faq_candidate("شماره تماس جویشگر چنده؟") is True
@@ -93,11 +107,10 @@ def test_ask_candidate_and_jev_farewell_and_contact_routes():
     assert OpenAILLMAdapter._is_jev_farewell_candidate("خداحافظ؟") is False
 
     async def check():
-        cfg = load_config("/app/config/ai-agent.yaml")
         adapter = OpenAILLMAdapter(
             "openai_llm",
-            cfg,
-            OpenAIProviderConfig(**cfg.providers["openai_llm"]),
+            app_config,
+            OpenAIProviderConfig(api_key="test-key"),
             {"jev_fast_faq": {"search": True, "ask": True, "farewell": True, "replies": {
                 "contact_info": {"text": "شماره تماس 03132121091"}
             }}},
@@ -135,7 +148,7 @@ def test_ask_candidate_and_jev_farewell_and_contact_routes():
     asyncio.run(check())
 
 
-def test_direct_sellers_filler_and_remaining_followup():
+def test_direct_sellers_name_listings_and_offer_remaining_results():
     query = "کلسیم کلراید"
     body = {
         "query": query,
@@ -149,8 +162,8 @@ def test_direct_sellers_filler_and_remaining_followup():
     res = {"status": "success", "result": {"structuredContent": body, "isError": False}}
     text, sellers = result_answer(SUPPLIERS, query, res, direct_sellers=True)
     lines = text.splitlines()
-    assert lines[0] == "بله، الان اسمای دقیقشونو بهتون می‌گم."
-    assert "فروشنده یک" in lines[1] and "فروشنده سه" in lines[1]
+    assert lines[0] == "فروشنده یک و فروشنده دو و فروشنده سه این محصول رو آگهی کردن."
+    assert "فروشنده چهار" not in lines[0]
     assert "بقیه‌شون رو هم بگم؟" in lines[1]
     assert sellers == ("فروشنده یک", "فروشنده دو", "فروشنده سه", "فروشنده چهار")
     assert "فروشنده چهار" in followup_reply("بقیه رو بگو", sellers, text.replace("\n", " "))
@@ -159,7 +172,7 @@ def test_direct_sellers_filler_and_remaining_followup():
     text_one, sellers_one = result_answer(
         SUPPLIERS, query, {"status": "success", "result": {"structuredContent": body_one, "isError": False}}, direct_sellers=True
     )
-    assert text_one == "بله، الان اسم دقیقشو بهتون می‌گم.\nفروشنده تک."
+    assert text_one == "فروشنده تک این محصول رو آگهی کرده."
     assert sellers_one == ("فروشنده تک",)
 
 
@@ -228,10 +241,9 @@ def test_mcp_cache_dedup_and_prefetch_allowlist():
     asyncio.run(run())
 
 
-def test_openai_stt_adapter_partial_pop_and_clear():
+def test_openai_stt_adapter_partial_pop_and_clear(app_config):
     import asyncio
     import json
-    from src.config import OpenAIProviderConfig, load_config
     from src.pipelines.openai import OpenAISTTAdapter
 
     class FakeResp:
@@ -261,11 +273,10 @@ def test_openai_stt_adapter_partial_pop_and_clear():
             return self.responses.pop(0)
 
     async def run():
-        cfg = load_config("/app/config/ai-agent.yaml")
         adapter = OpenAISTTAdapter(
             "openai_stt",
-            cfg,
-            OpenAIProviderConfig(**cfg.providers["openai_stt"]),
+            app_config,
+            OpenAIProviderConfig(api_key="test-key"),
             {"api_key": "test-key", "stt_base_url": "http://127.0.0.1:8880/gemini-stt/v1/audio/transcriptions"},
             session_factory=FakeSession,
         )
@@ -300,7 +311,7 @@ def test_colloquial_aya_ya_na_and_related_products_routes():
     assert search_candidate("کانکتور مدل 3112 دارید؟", catalog_aliases=True) is None
 
 
-def test_colloquial_product_phrasings_aliases_and_dual_agreement():
+def test_colloquial_product_phrasings_aliases_and_dual_agreement(app_config):
     assert search_candidate("کتراک دارید؟", catalog_aliases=True) == (SUPPLIERS, "کتراک")
     assert search_candidate("فروش کات راک دارید؟", catalog_aliases=True) == (SUPPLIERS, "کتراک")
     assert search_candidate("نه منظورم کت راک بود", catalog_aliases=True) == (SUPPLIERS, "کتراک")
@@ -317,11 +328,10 @@ def test_colloquial_product_phrasings_aliases_and_dual_agreement():
     # Dual agreement (local search_candidate + Jev choice=='supplier' at prob 0.54)
     # must route via JEV quick search instead of dropping to slow LLM.
     async def check_dual():
-        cfg = load_config("/app/config/ai-agent.yaml")
         adapter = OpenAILLMAdapter(
             "openai_llm",
-            cfg,
-            OpenAIProviderConfig(**cfg.providers["openai_llm"]),
+            app_config,
+            OpenAIProviderConfig(api_key="test-key"),
             {"jev_fast_faq": {"decisions_url": "http://127.0.0.1:8880/openrouter/alpha/decisions", "search": True, "replies": {}}},
         )
 
@@ -355,3 +365,161 @@ def test_colloquial_product_phrasings_aliases_and_dual_agreement():
         assert isinstance(res, dict) and res["name"] == SUPPLIERS and res["parameters"] == {"query": "کتراک"}
 
     asyncio.run(check_dual())
+
+
+@pytest.mark.parametrize("phrase", [
+    "خداحافظ",
+    "خدافظ",
+    "  بدرود  ",
+    "ممنون، بدرود!",
+    "خدا‌ نگه‌دار.",
+    "به امید دیدار",
+    "فعلاً!",
+    "دستتون درد نکنه، مزاحم نمی‌شم.",
+])
+def test_jev_accepts_persian_farewell_variants(phrase):
+    assert OpenAILLMAdapter._is_jev_farewell_candidate(phrase)
+
+
+@pytest.mark.parametrize("phrase", [
+    "آیا فعلاً پمپ آب دارین",
+    "فعلا می‌تونید صبر کنید",
+    "فعلاً قیمت رو بگید، لطفاً",
+    "بدرود؟",
+    "خدافظ یا نه",
+    "خداحافظی نکنید",
+    "سلام و بدرود چطور نوشته می‌شود؟",
+    "بله لطفاً",
+    "نه، ممنون",
+])
+def test_jev_does_not_treat_questions_and_continuations_as_farewells(phrase):
+    assert not OpenAILLMAdapter._is_jev_farewell_candidate(phrase)
+
+
+@pytest.mark.parametrize("phrase", [
+    "آیا کلرید کلسیم دارین؟",
+    "کلرید کلسیم موجود هست یا نه",
+    "کلرید کلسیم رو داری؟",
+    "کلرید کلسیم دارید آیا؟",
+])
+def test_jev_yes_no_availability_questions_use_a_grounded_search(phrase):
+    assert search_candidate(phrase, catalog_aliases=True) == (SUPPLIERS, "کلسیم کلراید")
+
+
+@pytest.mark.parametrize(("reply", "wants_names"), [
+    ("بله، لطفاً", True),
+    ("آره بگید", True),
+    ("بفرمایید", True),
+    ("نه، ممنون", False),
+    ("نه لازم نیست", False),
+    ("بله، ولی قیمتش چنده؟", False),
+    ("بله؟", False),
+])
+def test_jev_confirms_seller_names_only_for_a_clear_yes(reply, wants_names):
+    sellers = ("فروشنده الف", "فروشنده ب")
+    offer = "دو فروشنده پیدا کردم. می‌خواید اسمشون رو بگم؟"
+    actual = followup_reply(reply, sellers, offer)
+    assert actual == ("اسم فروشنده‌ها اینه: فروشنده الف و فروشنده ب." if wants_names else "")
+    assert followup_reply(reply, sellers, "قیمت در دسترس نبود.") == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("phrase", "choice", "confidence", "permitted", "expected"), [
+    ("خدافظ", "farewell", 0.88, True, "hangup_call"),
+    ("بدرود", "farewell", 0.95, True, "hangup_call"),
+    ("خدافظ", "farewell", 0.87, True, None),
+    ("بدرود", "other", 0.99, True, None),
+    ("بدرود", "farewell", 0.99, False, None),
+    ("بدرود؟", "farewell", 0.99, True, None),
+    ("آیا کلرید کلسیم دارین؟", "supplier", 0.50, True, SUPPLIERS),
+])
+async def test_jev_stream_requires_local_intent_provider_agreement_and_permission(
+    app_config, monkeypatch, phrase, choice, confidence, permitted, expected,
+):
+    adapter = OpenAILLMAdapter(
+        "openai_llm",
+        app_config,
+        OpenAIProviderConfig(api_key="test-key"),
+        {"jev_fast_faq": {
+            "decisions_url": "http://127.0.0.1:8880/mock",
+            "search": True, "farewell": True, "catalog_aliases": True,
+        }},
+    )
+    response = MagicMock(status=200)
+    response.json = AsyncMock(return_value={
+        "answers": {"route": {"choice": choice, "probabilities": {choice: confidence}}},
+    })
+    adapter._session = MagicMock(closed=False)
+    adapter._session.post.return_value.__aenter__.return_value = response
+    schemas = [
+        {"function": {"name": "hangup_call"}},
+        {"function": {"name": SUPPLIERS, "parameters": {
+            "properties": {"query": {"type": "string"}}, "required": ["query"],
+        }}},
+    ]
+    monkeypatch.setattr(adapter, "_in_call_tool_schemas", lambda *_: schemas if permitted else [])
+    slow_started = asyncio.Event()
+    slow_cancelled = asyncio.Event()
+    decision_finished = asyncio.Event()
+    decisions = []
+    real_decide = adapter._choose_jev_faq
+    should_ask_jev = permitted and phrase != "بدرود؟"
+
+    async def record_decision(*args):
+        decision = await real_decide(*args)
+        decisions.append(decision)
+        decision_finished.set()
+        return decision
+
+    async def normal(*_):
+        slow_started.set()
+        try:
+            if expected:
+                await asyncio.Future()
+            elif should_ask_jev:
+                await decision_finished.wait()
+            yield "مسیر عادی"
+        finally:
+            slow_cancelled.set()
+
+    monkeypatch.setattr(adapter, "_generate_regular_stream", normal)
+    monkeypatch.setattr(adapter, "_choose_jev_faq", record_decision)
+    async with asyncio.timeout(2):
+        output = [token async for token in adapter.generate_stream("test", phrase, {}, {})]
+    assert slow_started.is_set() and slow_cancelled.is_set()
+    if expected:
+        assert output == []
+        call, = adapter._pending_tool_calls_by_call["test"]
+        assert call["name"] == expected
+        assert call["parameters"] == ({"query": "کلسیم کلراید"} if expected == SUPPLIERS else {})
+        assert adapter._session.post.call_args.kwargs["json"]["state"] == phrase
+    else:
+        assert output == ["مسیر عادی"]
+        assert not adapter._pending_tool_calls_by_call.get("test")
+        assert decisions == ([""] if should_ask_jev else [])
+        if not should_ask_jev:
+            adapter._session.post.assert_not_called()
+
+
+def test_persian_product_correction_changes_the_search_query():
+    assert search_candidate("نه نه، منظورم کلرید کلسیم بود", catalog_aliases=True) == (
+        SUPPLIERS, "کلسیم کلراید",
+    )
+    assert search_candidate("نه، منظورم کلرید کلسیم بود، قیمتش چنده؟", catalog_aliases=True) is None
+
+
+@pytest.mark.parametrize(("phrase", "tools", "acked"), [
+    ("کتراک دارین؟", {SUPPLIERS}, True),
+    ("نه، منظورم کلرید کلسیم بود", {SUPPLIERS}, True),
+    ("چطور در جویشگر ثبت‌نام کنم؟", {FAQS}, True),
+    ("کتراک دارین؟", {FAQS}, False),
+    ("کلسیم دارید؟", {SUPPLIERS}, False),
+    ("کتراک دارید و قیمتش چنده؟", {SUPPLIERS}, False),
+    ("شماره تماس جویشگر چنده؟", {FAQS, SUPPLIERS}, False),
+    ("بله", {FAQS, SUPPLIERS}, False),
+    ("بدرود", {FAQS, SUPPLIERS}, False),
+])
+def test_pre_jev_cue_only_follows_an_authorized_search(phrase, tools, acked):
+    from src.pipelines.jev_routes import can_acknowledge_search
+
+    assert can_acknowledge_search(phrase, tools, catalog_aliases=True) is acked

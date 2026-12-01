@@ -187,9 +187,16 @@ pipelines:
           farewell: true
           direct_sellers: true
           catalog_aliases: true
+          search_ack:
+            delay_ms: 180
+            wavs:
+              - /app/config/jev-search-cues/take-a-look.wav
+              - /app/config/jev-search-cues/checking.wav
+              - /app/config/jev-search-cues/ill-look.wav
+              - /app/config/jev-search-cues/lets-see.wav
+              - /app/config/jev-search-cues/one-moment.wav
+              - /app/config/jev-search-cues/quick-look.wav
           quick_wavs:
-            "بله، الان اسم دقیقشو بهتون می‌گم.": /app/data/ambient/jooyeshgar-faq/sellers-yes-one.wav
-            "بله، الان اسمای دقیقشونو بهتون می‌گم.": /app/data/ambient/jooyeshgar-faq/sellers-yes-many.wav
             "توی نتایج جست‌وجو فروشنده‌ای پیدا نکردم. اگه اسم دیگه‌ای برای محصول هست، بفرمایید.": /app/data/ambient/jooyeshgar-faq/sellers-not-found.wav
           replies:
             company_name:
@@ -373,7 +380,7 @@ mcp:
         expose_as: mcp_jooyeshgar_search_faqs
 tools:
   hangup_call:
-    farewell_message: ممنون از تماستون، روز خوبی داشته باشید، خدانگهدار.
+    farewell_message: ممنون از تماستون، روز خوبی داشته باشید.
     policy:
       markers:
         end_call:

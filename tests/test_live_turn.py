@@ -1,3 +1,5 @@
+import pytest
+
 from src.pipelines.jev_routes import SUPPLIERS, search_candidate
 from src.pipelines.live_turn import SpokenChunk, SpokenPart, SpokenPlayback, is_passive_backchannel, speech_text, spoken_command
 
@@ -271,3 +273,137 @@ async def test_streaming_playback_stop_does_not_hang_on_prefilled_queue_cancel()
         except asyncio.TimeoutError as exc:
             raise AssertionError(f"iter {i}: drain_task hung after stop") from exc
         assert drain_outcome == "cancelled"
+
+
+@pytest.mark.parametrize("packet_ms", [20, 40])
+def test_real_pipeline_barge_vad_rejects_line_noise_and_admits_speech(packet_ms):
+    import audioop
+    import math
+    from pathlib import Path
+    import random
+    import struct
+    from types import SimpleNamespace
+
+    from src.engine import Engine, WEBRTC_VAD_AVAILABLE
+    from src.pipelines.live_turn import AcousticBargeClassifier
+
+    assert WEBRTC_VAD_AVAILABLE
+    sample_rate = 8000
+    frame_bytes = sample_rate * packet_ms * 2 // 1000
+    threshold = 450
+    rng = random.Random(301)
+    noise = struct.pack("<16000h", *(
+        int(530 * math.sin(2 * math.pi * 140 * index / sample_rate)) + rng.randint(-600, 600)
+        for index in range(16000)
+    ))
+    speech = (Path(__file__).parent / "fixtures/webrtcvad/test-audio.raw").read_bytes()[4800:]
+    size = min(len(speech), len(noise))
+    mixed = audioop.add(speech[:size], noise[:size], 2)
+
+    def barge_time(pcm):
+        session = SimpleNamespace(vad_state={"pipeline_live_turns": True})
+        classifier = AcousticBargeClassifier()
+        for start in range(0, len(pcm) - frame_bytes + 1, frame_bytes):
+            frame = pcm[start:start + frame_bytes]
+            rms = audioop.rms(frame, 2)
+            is_speech = rms >= threshold and Engine._is_pipeline_barge_speech(
+                session, frame, sample_rate, rms, threshold,
+            )
+            if classifier.feed(is_speech, rms, packet_ms) == "barge_in":
+                return packet_ms * (start // frame_bytes + 1)
+        return None
+
+    assert barge_time(noise) is None
+    speech_ms = barge_time(mixed)
+    assert speech_ms is not None
+    assert 320 <= speech_ms <= 520
+
+
+def test_repeat_targets_the_latest_price_or_phone():
+    from src.pipelines.live_turn import repeat_reply
+
+    assert spoken_command("شماره تماس رو دوباره بگید") == "repeat"
+    assert spoken_command("شماره را دوباره بگید") == "repeat"
+    assert repeat_reply("شماره رو دوباره بگید", "شماره شرکت ۰۹۱۲-۳۴۵-۶۷۸۹ است. ارسال هم داریم.", "") == (
+        "شماره اینه: ۰۹۱۲-۳۴۵-۶۷۸۹."
+    )
+    assert repeat_reply("چی گفتید؟", "ارسال داریم. قیمتش صد هزار تومنه.", "") == "قیمتش صد هزار تومنه."
+    assert repeat_reply("چی گفتید؟", "قیمتش صد هزار تومنه. ارسال هم داریم.", "") == (
+        "قیمتش صد هزار تومنه. ارسال هم داریم."
+    )
+    assert repeat_reply("شماره رو دوباره بگید", "شماره صفر سی و یک یا به سایت سر بزنید.", "") == (
+        "شماره صفر سی و یک."
+    )
+
+
+def test_keyboard_bursts_are_quieter_and_have_calm_gaps():
+    import audioop
+
+    from src.pipelines.live_turn import keyboard_wait_pcm
+
+    frame = b"\xe8\x03" * 160
+    audio = keyboard_wait_pcm(frame * 70, 8000)
+    levels = [audioop.rms(audio[i:i + 320], 2) for i in range(0, len(audio), 320)]
+    assert levels[:22] == [220] + [550] * 20 + [220]
+    assert levels[22:52] == [0] * 30
+    assert levels[52:81] == [220] + [550] * 27 + [220]
+    assert levels[81:119] == [0] * 38
+
+
+def test_search_cue_rotation_exhausts_the_pool_and_avoids_back_to_back_repeats(monkeypatch):
+    from src.engine import Engine
+
+    engine = Engine.__new__(Engine)
+    engine._early_ack_wav_orders = {}
+    paths = ("one.wav", "two.wav", "three.wav", "four.wav", "five.wav", "six.wav")
+    orders = iter((paths, paths[::-1], paths))
+
+    def use_next_order(remaining):
+        remaining[:] = next(orders)
+
+    monkeypatch.setattr("src.engine.random.shuffle", use_next_order)
+    picks = [engine._next_early_ack_wav(paths) for _ in range(18)]
+    assert all(set(picks[i:i + 6]) == set(paths) for i in range(0, 18, 6))
+    assert all(previous != current for previous, current in zip(picks, picks[1:]))
+
+
+def test_search_cue_keeps_every_frame_when_the_playback_queue_stalls():
+    import asyncio
+    from types import SimpleNamespace
+    from src.engine import Engine
+
+    async def run():
+        engine = Engine.__new__(Engine)
+        engine._early_ack_wav_orders = {}
+        engine.streaming_playback_manager = SimpleNamespace(is_stream_active=lambda *_: True)
+        frames = [bytes([index]) for index in range(16)]
+        engine._load_local_audio_frames = lambda *_: frames
+        queue = asyncio.Queue()
+        started = asyncio.Event()
+        task = asyncio.create_task(engine._play_pipeline_early_ack(
+            "call", "stream", queue, wav_paths=("cue.wav",), encoding="mulaw",
+            sample_rate=8000, delay_ms=0, started=started, stop_ev=asyncio.Event(),
+        ))
+        try:
+            async with asyncio.timeout(2):
+                await started.wait()
+                await asyncio.sleep(.065)
+                played = [await queue.get() for _ in frames]
+                await task
+            assert played == frames
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_click_cannot_promote_a_quiet_backchannel_to_a_barge_in():
+    from src.pipelines.live_turn import AcousticBargeClassifier
+
+    classifier = AcousticBargeClassifier()
+    for rms in [600] * 8 + [12000] + [600] * 10:
+        assert classifier.feed(True, rms, 20) == "none"
+    for _ in range(6):
+        assert classifier.feed(False, 100, 20) == "none"
+    assert classifier.feed(False, 100, 20) == "backchannel_ignored"

@@ -359,29 +359,44 @@ class PipelineOrchestrator:
             return getattr(raw_local, "enabled", True) is False
         return False
 
-    async def refresh_unhealthy_local_pipelines(self) -> int:
-        """Retry startup connectivity checks for valid local-component pipelines.
+    @staticmethod
+    def _has_loopback_http_connection_failure(result: Dict[str, Any]) -> bool:
+        for failure in result.get("failures", []):
+            details = failure.get("details") or {}
+            endpoint = details.get("endpoint")
+            if not details.get("exception") or not isinstance(endpoint, str):
+                continue
+            try:
+                url = urlparse(endpoint)
+                if url.scheme in ("http", "https") and url.hostname in ("127.0.0.1", "::1", "localhost"):
+                    return True
+            except ValueError:
+                continue
+        return False
 
-        Local AI Server commonly becomes reachable after the engine. Static
-        validation errors remain unavailable, and cloud-only pipelines are not
-        polled in the background. Returns the number of local pipelines that
-        are still unhealthy after the refresh.
+    async def refresh_unhealthy_local_pipelines(self) -> int:
+        """Retry Local AI and loopback HTTP connectivity checks after startup.
+
+        Returns the number of pipelines still eligible for a retry.
         """
         if not self._started:
             return 0
 
-        if self._is_base_local_disabled():
-            return 0
-
+        local_enabled = not self._is_base_local_disabled()
         pipelines = getattr(self.config, "pipelines", {}) or {}
         remaining = 0
         for name, entry in pipelines.items():
-            if name in self._invalid_pipelines or not self._uses_local_component(entry):
-                continue
             current = self._pipeline_validation_results.get(name, {})
-            if not current.get("healthy", False):
-                self._pipeline_validation_results[name] = await self._validate_pipeline_connectivity(name, entry)
-            if not self._pipeline_validation_results.get(name, {}).get("healthy", False):
+            if name in self._invalid_pipelines or current.get("healthy", False):
+                continue
+            retry_local_ai = local_enabled and self._uses_local_component(entry)
+            if not retry_local_ai and not self._has_loopback_http_connection_failure(current):
+                continue
+            result = await self._validate_pipeline_connectivity(name, entry)
+            self._pipeline_validation_results[name] = result
+            if not result.get("healthy", False) and (
+                retry_local_ai or self._has_loopback_http_connection_failure(result)
+            ):
                 remaining += 1
         return remaining
 

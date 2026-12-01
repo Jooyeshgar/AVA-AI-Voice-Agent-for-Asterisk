@@ -198,6 +198,7 @@ docker-data/
 !assets/outbound_prompts/
 !assets/outbound_prompts/**/*
 !assets/outbound_prompts/**/*.wav
+!config/jev-search-cues/*.wav
 !assets/outbound_prompts/**/*.ulaw
 
 # Admin UI user database (generated at first login)

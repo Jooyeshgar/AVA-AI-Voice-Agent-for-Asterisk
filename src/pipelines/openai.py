@@ -33,7 +33,7 @@ from ..audio import (
 from ..config import AppConfig, OpenAIProviderConfig
 from ..logging_config import get_logger
 from .base import LLMComponent, STTComponent, TTSComponent, LLMResponse
-from .jev_routes import ASK, FAQS, SUPPLIERS, ask_candidate, search_candidate
+from .jev_routes import ASK, FAQS, SUPPLIERS, ask_candidate, normalize, search_candidate
 from ..tools.registry import tool_registry
 from ..tools.telephony.hangup_policy import text_contains_end_call_intent
 
@@ -776,13 +776,16 @@ class OpenAILLMAdapter(LLMComponent):
 
     @staticmethod
     def _is_jev_farewell_candidate(transcript: str) -> bool:
-        text = transcript.strip().replace("\u200c", " ").translate(str.maketrans("يكى", "یکی"))
-        if not text or len(text) > 100 or len(text.split()) > 14 or any(ch.isdigit() for ch in text):
+        if len(transcript.strip()) > 100 or "?" in transcript or "؟" in transcript:
             return False
-        if "?" in text or "؟" in text:
+        text = normalize(transcript)
+        if not text or len(text.split()) > 14 or any(ch.isdigit() for ch in text):
             return False
-        return bool(re.search(
-            r"خدا\s*حافظ|خدافظ|خدا\s*نگه\s*دار|مزاحم\s*نمی\s*شم|کاری\s*ندارم|سوالی\s*ندارم|امری\s*نیست|همین\s*بود|زحمت\s*کشیدید|لطف\s*کردید|روز\s*خوش|فعلا",
+        if re.search(r"\b(?:آیا|یا نه)\b", text):
+            return False
+        return text == "فعلا" or bool(re.search(
+            r"\b(?:خدا *حافظ|خدافظ|خدا *نگه *دار|بدرود|به امید دیدار|مزاحم *نمی *شم|"
+            r"کاری *ندارم|سوالی *ندارم|امری *نیست|همین *بود|زحمت *کشیدید|لطف *کردید|روز *خوش)\b",
             text,
         ))
 
@@ -822,7 +825,10 @@ class OpenAILLMAdapter(LLMComponent):
             "contact_info": "Only asks for Jooyeshgar's own phone number, support contact number, or website address.",
             "supplier": "The caller is asking whether a product is available, what types of a product you have, correcting a product name they meant, or wants a supplier/seller for a product (even short technical/industrial names like کتراک or کانکتور, or with minor Persian speech-to-text typos).",
             "faq": "The caller only asks how to do something on Jooyeshgar, such as registering an account or listing a product.",
-            "farewell": "The caller is clearly ending the call or saying goodbye, with no remaining question or request.",
+            "farewell": (
+                "The caller clearly ends the call with no remaining question or request. "
+                "Examples include خداحافظ, خدافظ, خدا نگهدار, بدرود, and به امید دیدار."
+            ),
             "other": "Any other or mixed intent, such as exact stock or price, seller phone number, account-specific help, pure greeting with no product request, or broken fragment with no product.",
         }
         if candidate and candidate[0] == ASK:

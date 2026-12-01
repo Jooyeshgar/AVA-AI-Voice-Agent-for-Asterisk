@@ -70,7 +70,7 @@ def search_candidate(
     text = re.sub(r"(?:\s+(?:آیا|یا\s+نه))+$", "", text)
     if len(text.split()) > 18 or re.search(r"[0-9۰-۹٠-٩]{3,}", text):
         return None
-    if re.search(r"\b(?:و|یا|اما|ولی|قیمت|شماره|ایمیل|موبایل|خداحافظ|تماس|چند|کدوم|کدام)\b", text):
+    if re.search(r"\b(?:و|یا|اما|ولی|قیمت(?:ش)?|شماره|ایمیل|موبایل|خداحافظ|تماس|چند|کدوم|کدام)\b", text):
         return None
     text = re.sub(
         r"^(?:(?:سلام|ببخشید|لطفا|آیا|آهان|اها|خیلی\s+هم\s+عالی|عالی|ممنون|مرسی|باشه|خب|خیلی\s+(?:خب|خوب)|ببینم|می\s+خواستم\s+ببینم|می\s+خواستم\s+بپرسم|نه\s+ببین|ببینید|ببین|عرضم\s+به\s+حضورتون|حقیقتش|راستش|من)\s+)+|\s+لطفا$",
@@ -97,7 +97,7 @@ def search_candidate(
         r"^(?P<product>.+?)\s+(?:چی|چطور)$",
         r"^(?P<product>.+?)(?:\s+رو)?\s+کی\s+(?:می\s*فروشه|داره)$",
         r"^کی\s+(?P<product>.+?)(?:\s+رو)?\s+(?:می\s*فروشه|داره)$",
-        r"^(?:نه\s+)?(?:ببخشید\s+)?منظورم\s+(?P<product>.+?)(?:\s+(?:بود|هست|است))?$",
+        r"^(?:نه\s+)*(?:ببخشید\s+)?منظورم\s+(?P<product>.+?)(?:\s+(?:بود|هست|است))?$",
     )
     for idx_pat, pattern in enumerate(patterns):
         match = re.fullmatch(pattern, text)
@@ -116,6 +116,12 @@ def search_candidate(
         return SUPPLIERS, product
     return None
 
+
+
+def can_acknowledge_search(transcript: str, tools: set[str], *, catalog_aliases: bool) -> bool:
+    """Preview a search cue only when the caller can use the matching lookup."""
+    candidate = search_candidate(transcript, catalog_aliases=catalog_aliases)
+    return bool(candidate and candidate[0] in (SUPPLIERS, FAQS) and candidate[0] in tools)
 
 
 def ask_candidate(transcript: str) -> str | None:
@@ -187,14 +193,12 @@ def result_answer(
         return None
     if direct_sellers:
         if len(sellers) == 1:
-            return f"بله، الان اسم دقیقشو بهتون می‌گم.\n{sellers[0]}.", tuple(sellers)
-        if len(sellers) <= 3:
-            return f"بله، الان اسمای دقیقشونو بهتون می‌گم.\n{' و '.join(sellers)}.", tuple(sellers)
-        rest = len(sellers) - 3
-        return (
-            f"بله، الان اسمای دقیقشونو بهتون می‌گم.\n{'، '.join(sellers[:3])}. {rest} فروشنده دیگه هم هست، بقیه‌شون رو هم بگم؟",
-            tuple(sellers),
-        )
+            return f"{sellers[0]} این محصول رو آگهی کرده.", tuple(sellers)
+        first_names = " و ".join(sellers[:3])
+        listing = f"{first_names} این محصول رو آگهی کردن."
+        if len(sellers) > 3:
+            listing += f"\n{len(sellers) - 3} فروشنده دیگه هم هست، بقیه‌شون رو هم بگم؟"
+        return listing, tuple(sellers)
     if len(sellers) == 1:
         return "برای این محصول یه فروشنده پیدا کردم. می‌خواید اسمش رو بگم؟", tuple(sellers)
     numbers = {2: "دو", 3: "سه", 4: "چهار", 5: "پنج"}
@@ -206,16 +210,20 @@ def followup_reply(transcript: str, sellers: tuple[str, ...], last_answer: str) 
     text = normalize(transcript)
     if re.fullmatch(r"(?:لطفا )?(?:دوباره بگو|تکرار کن|دوباره بگید|یه بار دیگه بگید|تکرار کنید)", text):
         return last_answer
+    confirms_offer = "?" not in transcript and "؟" not in transcript and bool(re.fullmatch(
+        r"(?:(?:بله|آره|اره|آری)(?: بفرمایید| بگو| بگید)?|بفرمایید|بگو|بگید)(?: لطفا)?",
+        text,
+    ))
     if len(sellers) > 3 and (
         re.fullmatch(r"(?:لطفا )?(?:بقیه|بقیه شون|ادامه|ادامه شو)(?: رو)?(?: بگو| بگید| بفرمایید)?", text)
         or (
             "بقیه شون رو هم بگم" in normalize(last_answer)
-            and re.fullmatch(r"(?:بله|آره|اره|آری|بفرمایید|بگو|بگید)(?: لطفا)?", text)
+            and confirms_offer
         )
     ):
         return f"بقیه فروشنده‌ها اینا هستن: {' و '.join(sellers[3:])}."
-    if sellers and "می خواید اسمش" in normalize(last_answer) and re.fullmatch(
-        r"(?:بله|آره|اره|آری|بفرمایید|بگو|بگید|اسمشون رو بگو)(?: لطفا)?", text
+    if sellers and "می خواید اسمش" in normalize(last_answer) and (
+        confirms_offer or re.fullmatch(r"اسمشون رو بگو(?: لطفا)?", text)
     ):
         return f"اسم فروشنده{'‌ها' if len(sellers) > 1 else ''} اینه: {' و '.join(sellers)}."
     match = re.fullmatch(r"(?:لطفا )?(?:گزینه |فروشنده )?([^ ]+)(?: رو)?(?: بگو| بگید| بفرمایید)?", text)

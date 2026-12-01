@@ -116,7 +116,7 @@ from .utils.diagnostic_paths import DEFAULT_DIAGNOSTIC_CAPTURE_DIR
 from .utils.voice_catalog import GROK_FOREIGN_VOICE_IDS, known_voice_map
 from src.pipelines.base import LLMResponse
 from .pipelines.google import GoogleGenerationIncompleteError
-from .pipelines.live_turn import AcousticBargeClassifier, SpokenChunk, SpokenPart, is_passive_backchannel, recovery_due, repeat_price, should_split_first_clause, speech_text, spoken_command
+from .pipelines.live_turn import AcousticBargeClassifier, SpokenChunk, SpokenPart, is_passive_backchannel, keyboard_wait_pcm, recovery_due, repeat_reply, should_split_first_clause, speech_text, spoken_command
 from src.tools.telephony.hangup_policy import (
     DEFAULT_HANGUP_MARKERS,
     resolve_effective_hangup_policy,
@@ -466,7 +466,7 @@ class Engine:
         self._attended_transfer_helper_rtp_lock = asyncio.Lock()
         # Per-call transcript timing cache for latency histograms
         self._last_transcript_ts: Dict[str, float] = {}
-        self._local_audio_frame_cache: Dict[Tuple[str, str, int], List[bytes]] = {}
+        self._local_audio_frame_cache: Dict[Tuple[str, str, int, bool], List[bytes]] = {}
         self._tool_wait_filler_idx: int = 0
         self._early_ack_wav_orders: Dict[Tuple[str, ...], Tuple[Optional[str], List[str]]] = {}
 
@@ -2865,7 +2865,7 @@ class Engine:
             logger.debug("Local warm loop exited", exc_info=True)
 
     async def _pipeline_readiness_refresh_loop(self, interval_sec: float = 15.0) -> None:
-        """Refresh local pipeline readiness after Local AI Server startup races."""
+        """Refresh pipeline readiness when local backends start after the engine."""
         refresh = getattr(self.pipeline_orchestrator, "refresh_unhealthy_local_pipelines", None)
         if not callable(refresh):
             return
@@ -9255,7 +9255,7 @@ class Engine:
                             call_id=call_id,
                             clip=os.path.basename(wav_path),
                         )
-                idx += 1
+                    idx += 1
                 if stop_ev is not None:
                     try:
                         await asyncio.wait_for(stop_ev.wait(), timeout=0.020)
@@ -9339,11 +9339,13 @@ class Engine:
         wav_path: str,
         target_encoding: str,
         target_rate: int,
+        *,
+        keyboard_bursts: bool = False,
     ) -> List[bytes]:
         """Load, convert, and cache 20ms encoded frames for local call audio."""
         norm_enc = str(target_encoding or "mulaw").strip().lower()
         norm_rate = int(target_rate or 8000)
-        cache_key = (str(wav_path), norm_enc, norm_rate)
+        cache_key = (str(wav_path), norm_enc, norm_rate, keyboard_bursts)
         cached = self._local_audio_frame_cache.get(cache_key)
         if cached is not None:
             return cached
@@ -9366,6 +9368,8 @@ class Engine:
             frame_samples = max(1, norm_rate // 50)
             frame_width = frame_samples * 2
             pcm_bytes += bytes(-len(pcm_bytes) % frame_width)
+            if keyboard_bursts:
+                pcm_bytes = keyboard_wait_pcm(pcm_bytes, norm_rate)
             if norm_enc in ("mulaw", "ulaw", "mu-law", "g711_ulaw"):
                 encoded = pcm16le_to_mulaw(pcm_bytes)
                 frame_width = frame_samples
@@ -12601,9 +12605,16 @@ class Engine:
             if self._pipeline_forced.get(caller_channel_id):
                 preroll = b""
                 live_turns = session.vad_state.get("pipeline_live_turns") is True
-                if session.audio_capture_enabled and live_turns:
-                    session.vad_state.pop("pipeline_barge_preroll", None)
-                    session.vad_state.pop("pipeline_barge_classifier", None)
+                if live_turns:
+                    playback_started = None if session.audio_capture_enabled else session.tts_started_ts
+                    if session.vad_state.get("pipeline_barge_started") != playback_started:
+                        # Keep evidence and preroll scoped to a single playback.
+                        for key in ("pipeline_barge_preroll", "pipeline_barge_classifier",
+                                    "pipeline_barge_vad", "pipeline_barge_reframed_vad"):
+                            session.vad_state.pop(key, None)
+                        session.vad_state["pipeline_barge_started"] = playback_started
+                        session.barge_in_candidate_ms = 0
+                        session.barge_start_ts = 0.0
                 # AAVA-28: Check gating to prevent agent from hearing its own TTS output
                 if not session.audio_capture_enabled:
                     # Pipelines: allow barge-in detection during TTS gating, but do not forward audio until triggered.
@@ -12668,9 +12679,7 @@ class Engine:
                         speech_candidate = self._is_pipeline_barge_speech(
                             session, pcm_bytes, pcm_rate, energy, threshold
                         )
-                    use_acoustic_cls = (
-                        live_turns and getattr(session, "conversation_state", None) != "greeting"
-                    )
+                    use_acoustic_cls = live_turns
                     cls_decision = "none"
                     classifier = None
                     if use_acoustic_cls:
@@ -14169,17 +14178,36 @@ class Engine:
         session: CallSession, pcm: bytes, sample_rate: int, rms: int, threshold: int
     ) -> bool:
         """Confirm speech on the caller leg before interrupting live pipeline playback."""
+        if not pcm or len(pcm) % 2:
+            return False
         dc = audioop.avg(pcm, 2)
         if rms * rms - dc * dc < threshold * threshold:
             return False
+        live_turns = session.vad_state.get("pipeline_live_turns") is True
+        if live_turns:
+            centered = audioop.bias(pcm, 2, -dc) if dc else pcm
+            # Broadband hiss can look voiced to WebRTC even at steady levels.
+            # Ignore frames dominated by sample-to-sample sign changes.
+            if audioop.cross(centered, 2) * 5 >= len(centered):
+                return False
         if WEBRTC_VAD_AVAILABLE and sample_rate in (8000, 16000, 32000, 48000):
             if len(pcm) in (sample_rate // 50, sample_rate // 25, sample_rate * 3 // 50):
                 detector = session.vad_state.get("pipeline_barge_vad")
                 if detector is None:
-                    detector = webrtcvad.Vad(1 if session.vad_state.get("pipeline_live_turns") else 2)
+                    detector = webrtcvad.Vad(1 if live_turns else 2)
                     session.vad_state["pipeline_barge_vad"] = detector
                 return bool(detector.is_speech(pcm, sample_rate))
-        return True
+        if not live_turns:
+            return True
+        if not WEBRTC_VAD_AVAILABLE:
+            return False
+        # Irregular or wideband packets still require speech evidence. A lone
+        # voiced slice must not count as a whole packet of sustained speech.
+        framed = session.vad_state.get("pipeline_barge_reframed_vad")
+        if framed is None:
+            framed = UpstreamSpeechEvidence(mode=1, min_voiced_fraction=0.5)
+            session.vad_state["pipeline_barge_reframed_vad"] = framed
+        return framed.observe(pcm, sample_rate) is True
 
     def _resolve_barge_in_min_ms(
         self,
@@ -18738,7 +18766,7 @@ class Engine:
                 async def run_turn(transcript_text: str, *, recovery: bool = False) -> None:
                     nonlocal conversation_history, last_jev_sellers, last_jev_answer
                     nonlocal pending_reply, last_heard_reply, interrupted_request
-                    from .pipelines.jev_routes import followup_reply, result_answer
+                    from .pipelines.jev_routes import FAQS, SUPPLIERS, can_acknowledge_search, followup_reply, result_answer
                     if not self._pipeline_output_allowed(
                         call_id, session, stage="turn-start"
                     ):
@@ -18887,6 +18915,17 @@ class Engine:
                     # Build context with conversation history
                     # System prompt only in first turn (when history is empty)
                     context_for_llm = {"prior_messages": _sanitize_for_llm(conversation_history)}
+                    jev_faq = (llm_options or {}).get("jev_fast_faq")
+                    live_jev = live_turns and isinstance(jev_faq, dict) and jev_faq.get("search") is True
+                    search_ack = jev_faq.get("search_ack") if live_jev else None
+                    search_ack = search_ack if isinstance(search_ack, dict) else {}
+                    search_paths = search_ack.get("wavs")
+                    jev_search_paths = tuple(dict.fromkeys(
+                        path for path in search_paths if isinstance(path, str) and path
+                    )) if isinstance(search_paths, list) else ()
+                    jev_search_delay = search_ack.get("delay_ms")
+                    if type(jev_search_delay) is not int or not 100 <= jev_search_delay <= 2000:
+                        jev_search_delay = 180
                     jev_reply = followup_reply(transcript_text, last_jev_sellers, last_jev_answer)
                     reply_override = jev_reply
                     if recovery:
@@ -18907,10 +18946,7 @@ class Engine:
                                 await self._no_input_note_processing(call_id, False)
                                 return
                         if command == "repeat" and not reply_override:
-                            if transcript_text.strip().startswith("قیمت"):
-                                reply_override = repeat_price(last_heard_reply) or repeat_price(pending_reply)
-                            else:
-                                reply_override = last_heard_reply or pending_reply
+                            reply_override = repeat_reply(transcript_text, last_heard_reply, pending_reply)
                         if pending_reply and not jev_reply:
                             last_jev_sellers = ()
                             last_jev_answer = ""
@@ -18925,7 +18961,7 @@ class Engine:
                     # EOS sentinel, then stop_streaming_playback so the slot is free
                     # for the real LLM→TTS streaming overlap that follows.
                     _streaming_cfg = getattr(self.config, "streaming", None)
-                    _filler_enabled = getattr(_streaming_cfg, "pipeline_filler_enabled", False) if _streaming_cfg else False
+                    _filler_enabled = not live_jev and bool(getattr(_streaming_cfg, "pipeline_filler_enabled", False))
                     if _filler_enabled and pipeline.tts_adapter:
                         _filler_phrases = getattr(_streaming_cfg, "pipeline_filler_phrases", None) or []
                         if _filler_phrases:
@@ -19083,12 +19119,29 @@ class Engine:
                             if not stream_id:
                                 raise RuntimeError("start_streaming_playback returned no stream_id")
 
+                            selected_ack_paths = ack_paths
+                            selected_ack_delay = ack_delay
+                            jev_cue_scheduled = False
+                            if live_jev:
+                                selected_ack_paths = ()
+                                if (
+                                    jev_search_paths and isinstance(wait_audio, dict)
+                                    and wait_audio.get("filler_enabled") and not reply_override
+                                ):
+                                    configured_searches = set(wait_audio.get("search_tools") or ())
+                                    cue_tools = set(llm_options.get("tools") or ())
+                                    if configured_searches:
+                                        cue_tools &= configured_searches
+                                    if can_acknowledge_search(
+                                        llm_transcript, cue_tools,
+                                        catalog_aliases=jev_faq.get("catalog_aliases") is True,
+                                    ):
+                                        selected_ack_paths = jev_search_paths
+                                        selected_ack_delay = jev_search_delay
                             if (
-                                not _filler_enabled
-                                and not recovery
-                                and ack_paths
-                                and type(ack_delay) is int
-                                and 100 <= ack_delay <= 2000
+                                not _filler_enabled and not recovery and selected_ack_paths
+                                and type(selected_ack_delay) is int
+                                and 100 <= selected_ack_delay <= 2000
                             ):
                                 policy = resolve_hangup_policy(self._tool_config_for_session(session).get("tools") or {})
                                 end_markers = normalize_marker_list(
@@ -19098,10 +19151,11 @@ class Engine:
                                     text_contains_end_call_intent(transcript_text, end_markers)
                                     or text_is_short_polite_closing(transcript_text)
                                 ):
+                                    jev_cue_scheduled = live_jev
                                     early_ack_task = asyncio.create_task(self._play_pipeline_early_ack(
-                                        call_id, stream_id, stream_q, wav_paths=ack_paths,
-                                        encoding=tts_encoding, sample_rate=tts_rate, delay_ms=ack_delay,
-                                        started=early_ack_started, typing_path=early_typing_path,
+                                        call_id, stream_id, stream_q, wav_paths=selected_ack_paths,
+                                        encoding=tts_encoding, sample_rate=tts_rate, delay_ms=selected_ack_delay,
+                                        started=early_ack_started, typing_path=None if live_jev else early_typing_path,
                                         typing_delay_ms=early_typing_delay_ms,
                                         stop_ev=early_ack_stop_ev,
                                     ))
@@ -19163,8 +19217,6 @@ class Engine:
                                     call_id=call_id,
                                     pipeline=pipeline_label,
                                 )
-
-                            jev_faq = (llm_options or {}).get("jev_fast_faq")
 
                             def _find_local_wav(frag: str) -> str | None:
                                 if not isinstance(jev_faq, dict):
@@ -19340,9 +19392,12 @@ class Engine:
                             if (
                                 not full_response_text.strip()
                                 and early_ack_task is not None
-                                and early_ack_started.is_set()
+                                and (early_ack_started.is_set() or jev_cue_scheduled)
                                 and next_tools
-                                and next_tools[0].get("name") in (wait_audio.get("search_tools") or [])
+                                and (
+                                    next_tools[0].get("name") in (wait_audio.get("search_tools") or [])
+                                    or (jev_cue_scheduled and next_tools[0].get("name") in (SUPPLIERS, FAQS))
+                                )
                             ):
                                 # Search can start while the already audible cue finishes.
                                 # The continuation can take the same queue if it is ready sooner.
@@ -19950,7 +20005,11 @@ class Engine:
                                     except Exception:
                                         preview_canonical = str(name or "").strip().lower()
                                     wait_ux_cfg = self._resolve_tool_wait_ux_options(session, pipeline)
-                                    wait_filler_on = bool(wait_ux_cfg["filler_enabled"]) and not early_ack_played
+                                    jev_search_wait = live_jev and preview_canonical in (SUPPLIERS, FAQS)
+                                    wait_filler_on = (
+                                        bool(wait_ux_cfg["filler_enabled"]) and not early_ack_played
+                                        and (not jev_search_wait or bool(jev_search_paths))
+                                    )
                                     wait_typing_on = bool(wait_ux_cfg["typing_enabled"])
                                     wait_modes = wait_ux_cfg["modes"]
                                     search_tools = wait_ux_cfg["search_tools"]
@@ -19965,7 +20024,7 @@ class Engine:
                                             "leave_voicemail",
                                         )
                                         and (wait_filler_on or wait_typing_on)
-                                        and not (early_typing_path and early_ack_tail is not None)
+                                        and not (not live_jev and early_typing_path and early_ack_tail is not None)
                                         and self._pipeline_tts_uses_streaming(pipeline)
                                         and self._pipeline_output_allowed(call_id, session, stage="tool-wait-ux")
                                     ):
@@ -19997,9 +20056,14 @@ class Engine:
                                                 return not wait_stop_ev.is_set()
 
                                             typing_delay = wait_ux_cfg["typing_min_delay_ms"] / 1000
+                                            if jev_search_wait:
+                                                typing_delay = max(1.2, typing_delay)
                                             typing_due = wait_started_at + typing_delay
                                             filler_path = wait_mode.get("filler_wav") if wait_mode is not None else None
-                                            speech_scheduled = wait_filler_on and (wait_mode is None or bool(filler_path))
+                                            use_jev_cue = jev_search_wait and wait_filler_on and bool(jev_search_paths)
+                                            speech_scheduled = wait_filler_on and (
+                                                use_jev_cue or wait_mode is None or bool(filler_path)
+                                            )
                                             use_typing = wait_typing_on and (
                                                 typing_delay > 0 or wait_mode is None or wait_mode.get("typing") is True
                                             )
@@ -20055,8 +20119,10 @@ class Engine:
 
                                                 # Pace local clips so a ready answer can take over between frames.
                                                 played_filler = False
-                                                if wait_mode is not None:
-                                                    if wait_filler_on and len(ack_paths) > 1 and not wait_stop_ev.is_set():
+                                                if wait_mode is not None or use_jev_cue:
+                                                    if use_jev_cue:
+                                                        filler_path = self._next_early_ack_wav(jev_search_paths)
+                                                    elif wait_filler_on and len(ack_paths) > 1 and not wait_stop_ev.is_set():
                                                         filler_path = self._next_early_ack_wav(ack_paths)
                                                     logger.info(
                                                         "Selected local tool wait audio",
@@ -20129,9 +20195,10 @@ class Engine:
                                                         return
                                                     typing_wav = str(wait_ux_cfg["typing_wav"])
                                                     typing_frames = await asyncio.to_thread(
-                                                        self._load_local_audio_frames, typing_wav, w_enc, w_rate
+                                                        self._load_local_audio_frames, typing_wav, w_enc, w_rate,
+                                                        keyboard_bursts=jev_search_wait,
                                                     )
-                                                    if typing_frames:
+                                                    if typing_frames and not wait_stop_ev.is_set():
                                                         for _ in range(5 if played_filler and not typing_delay else 0):
                                                             if wait_stop_ev.is_set():
                                                                 break

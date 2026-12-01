@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Require fresh speech evidence for each Persian pipeline playback and reject
+  broadband hiss, isolated peaks and unconfirmed AudioSocket packet formats
+  during barge-in.
+- Rotate short Persian acknowledgements for authorized Jev searches while the
+  decision and tool run. Preserve complete cue audio through brief queue stalls.
+- Give Persian Jev callers direct, grounded seller answers, focused repeats,
+  and softer keyboard bursts reserved for slow searches.
+- Recognize more Persian Jev farewells and distinguish seller-name confirmations
+  from follow-up questions.
+- Retry loopback HTTP pipeline connectivity after engine startup so a late-starting
+  Persian Voice Server can recover its pipeline health status.
+
 ### Added
 
 - Add opt-in live telephone turn handling for Persian STT pipelines,

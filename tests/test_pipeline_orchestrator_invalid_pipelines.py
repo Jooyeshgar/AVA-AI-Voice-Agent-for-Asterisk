@@ -143,3 +143,46 @@ async def test_cloud_only_pipeline_is_not_background_polled(monkeypatch):
     monkeypatch.setattr(orchestrator, "_validate_pipeline_connectivity", should_not_run)
 
     assert await orchestrator.refresh_unhealthy_local_pipelines() == 0
+
+
+@pytest.mark.asyncio
+async def test_loopback_rest_pipeline_recovers_even_with_local_ai_disabled(monkeypatch):
+    config = _build_app_config_with_one_invalid_pipeline()
+    config.providers["local"] = {"enabled": False}
+    orchestrator = PipelineOrchestrator(config)
+    rest_entry = config.pipelines["openai_stack"]
+    orchestrator.config.pipelines = {
+        "telephone": rest_entry,
+        "cloud": rest_entry,
+        "invalid_credentials": rest_entry,
+        "local_ai": SimpleNamespace(stt="local_stt", llm="native_llm", tts="local_tts"),
+    }
+    orchestrator._started = True
+
+    def connection_failure(endpoint):
+        return {"healthy": False, "failures": [{
+            "details": {"endpoint": endpoint, "exception": "Connection refused"},
+        }]}
+
+    orchestrator._pipeline_validation_results = {
+        "telephone": connection_failure("http://127.0.0.1:8880/gemini-stt/v1/audio/transcriptions"),
+        "cloud": connection_failure("https://api.example.com/v1/audio/transcriptions"),
+        "invalid_credentials": {"healthy": False, "failures": [{
+            "details": {"endpoint": "http://127.0.0.1:8880/v1", "status_code": 401},
+        }]},
+        "local_ai": connection_failure("ws://127.0.0.1:8765/ws"),
+    }
+    calls = []
+
+    async def now_healthy(name, entry):
+        calls.append((name, entry))
+        return {"healthy": True, "failures": []}
+
+    monkeypatch.setattr(orchestrator, "_validate_pipeline_connectivity", now_healthy)
+
+    assert await orchestrator.refresh_unhealthy_local_pipelines() == 0
+    assert calls == [("telephone", rest_entry)]
+    assert orchestrator.is_pipeline_ready("telephone")
+    assert not orchestrator.is_pipeline_ready("cloud")
+    assert not orchestrator.is_pipeline_ready("invalid_credentials")
+    assert not orchestrator.is_pipeline_ready("local_ai")

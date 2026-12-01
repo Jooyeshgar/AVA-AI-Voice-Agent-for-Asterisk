@@ -105,20 +105,37 @@ Set `options.llm.jev_fast_faq.search` to `true` to allow Jev to select the
 existing read-only Jooyeshgar search tools for single-intent utterances with
 a locally extractable query. Agent tool permissions and the current schema
 still apply. Exact structured results can use a short template, and an
-immediate caller follow-up can select a seller from the same result.
+immediate caller follow-up can select a seller from the same result. A clear
+confirmation such as `آره بگید` can accept a seller-name offer. Jev still
+requires its farewell decision and the agent's hangup tool permission before
+taking the farewell route for phrases such as `خدافظ` and `بدرود`. With
+`direct_sellers` enabled, AVA names matching advertisers without implying
+stock. For live Jev searches, `options.llm.jev_fast_faq.search_ack`
+can specify a list of prerecorded `wavs` and a `delay_ms` from 100 to 2000.
+The agent must have filler enabled and permission for the lookup. AVA rotates
+the clips while the decision and lookup run and avoids a second spoken cue
+when the tool starts. With typing enabled, short keyboard bursts start after
+at least 1.2 seconds of search wait and stop when the answer is ready.
 
 Set `options.stt.telephone_live_turns: true` for a streaming-downstream
 AudioSocket pipeline that uses the Persian Voice Server's chunked transcription
 endpoints. Configure the endpoint's silence duration as appropriate for the
 model. AVA sends fixed-size REST chunks, retains caller audio preceding a
 confirmed interruption, and waits for any final transcription in progress
-before requesting clarification. Conversation history counts whole synthesized
+before requesting clarification. During playback, WebRTC VAD and the acoustic
+duration check admit sustained caller speech and suppress brief backchannels,
+broadband hiss and isolated loud peaks. Greeting protection and the barge-in
+cooldown still apply. Search cues, keyboard waits, and the streamed farewell
+can be interrupted once those conditions are met. Bridge check-ins and
+transfer screening retain their existing protections. Conversation history counts whole synthesized
 segments after they are sent. The engine owns farewell playback and allows
 caller speech to interrupt it before it commits the hangup. This
 is a per-pipeline deployment setting. Other audio transports keep their
 existing behavior. `options.llm.jev_fast_faq.catalog_aliases` enables exact
 catalog normalization in the Jev route. These specialized settings are
-managed in deployment YAML alongside the endpoint profile.
+managed in deployment YAML alongside the endpoint profile. When an HTTP endpoint on
+`127.0.0.1`, `::1`, or `localhost` fails to connect during startup, AVA retries
+pipeline connectivity in the background while that failure persists.
 
 
 ### Additional Pipeline Providers (v6.4.0+)

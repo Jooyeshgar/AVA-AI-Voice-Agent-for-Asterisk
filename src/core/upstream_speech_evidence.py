@@ -1,4 +1,4 @@
-"""Call-local speech evidence for upstream noise-floor recovery, not turn taking."""
+"""Call-local speech evidence from framed AudioSocket PCM."""
 from __future__ import annotations
 
 import audioop
@@ -19,8 +19,10 @@ class UpstreamSpeechEvidence:
     never a negative speech verdict.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, mode: int = 2, min_voiced_fraction: float = 0.0) -> None:
         self.available = webrtcvad is not None
+        self._mode = mode
+        self._min_voiced_fraction = min_voiced_fraction
         self._vad = None
         self._input_rate: Optional[int] = None
         self._resample_state = None
@@ -43,7 +45,7 @@ class UpstreamSpeechEvidence:
             if rate != self._input_rate:
                 self.pause()
                 self._input_rate = rate
-                self._vad = webrtcvad.Vad(2)
+                self._vad = webrtcvad.Vad(self._mode)
             detector_rate = rate if rate in (8000, 16000, 32000, 48000) else 16000
             if detector_rate != rate:
                 pcm16, self._resample_state = audioop.ratecv(
@@ -53,16 +55,16 @@ class UpstreamSpeechEvidence:
             frame_bytes = detector_rate * 2 // 100  # Exactly 10 ms.
             complete_bytes = len(data) // frame_bytes * frame_bytes
             self._pending = data[complete_bytes:]
-            voiced = False
+            voiced = 0
             for start in range(0, complete_bytes, frame_bytes):
                 # Consume every frame even after a positive result: VAD is stateful.
-                positive = self._vad.is_speech(data[start:start + frame_bytes], detector_rate)
-                voiced = voiced or positive
-            if voiced:
-                return True
+                voiced += int(self._vad.is_speech(data[start:start + frame_bytes], detector_rate))
             # A resampler can leave a fractional frame on every packet. Retain
             # that tail, but still use evidence from the complete real frames.
-            return False if complete_bytes else None
+            frames = complete_bytes // frame_bytes
+            if not frames:
+                return None
+            return voiced > 0 and voiced >= frames * self._min_voiced_fraction
         except Exception:
             self.available = False
             self.pause()
