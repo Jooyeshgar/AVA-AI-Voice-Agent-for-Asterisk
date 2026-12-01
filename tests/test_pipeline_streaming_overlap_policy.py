@@ -78,7 +78,8 @@ def test_resolve_pipeline_streaming_overlap(
     assert _resolve_pipeline_streaming_overlap(streaming_config, tts_options) == expected
 
 
-def test_early_ack_yields_to_fast_answer():
+@pytest.mark.parametrize("delay_ms", [40, 450])
+def test_early_ack_yields_to_fast_answer(delay_ms):
     import asyncio
 
     from src.engine import Engine
@@ -90,9 +91,9 @@ def test_early_ack_yields_to_fast_answer():
         queue = asyncio.Queue()
         task = asyncio.create_task(engine._play_pipeline_early_ack(
             "call", "stream", queue, wav_paths=("unused",), encoding="mulaw",
-            sample_rate=8000, delay_ms=450,
+            sample_rate=8000, delay_ms=delay_ms,
         ))
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(delay_ms / 10000)
         task.cancel()
         assert await task is False
         assert queue.empty()

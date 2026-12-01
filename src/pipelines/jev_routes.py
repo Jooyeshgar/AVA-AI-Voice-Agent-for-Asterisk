@@ -146,6 +146,71 @@ def ask_candidate(transcript: str) -> str | None:
         return transcript.strip()
     return None
 
+def _product_tokens(text: str) -> set[str]:
+    text = normalize(text)
+    for alias, canonical in _PRODUCT_ALIASES.items():
+        text = re.sub(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", canonical, text)
+    for alias, canonical in _BILINGUAL_TECH_ALIASES.items():
+        text = re.sub(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", canonical, text)
+    return set(text.split())
+
+
+def _clean_optional_text(value: Any, *, max_len: int = 80) -> str:
+    if value is None or isinstance(value, bool):
+        return ""
+    text = " ".join(str(value).split())
+    if not text or len(text) > max_len or _UNSAFE.search(text):
+        return ""
+    return text
+
+
+def extract_supplier_records(query: str, result: dict[str, Any]) -> tuple[dict[str, Any], ...]:
+    if not isinstance(result, dict) or result.get("status") != "success":
+        return ()
+    payload = result.get("result")
+    body = payload.get("structuredContent") if isinstance(payload, dict) and not payload.get("isError") else None
+    if not isinstance(body, dict) or normalize(str(body.get("query", ""))) != normalize(query):
+        return ()
+    results = body.get("results")
+    if not isinstance(results, list):
+        return ()
+
+    query_terms = _product_tokens(query)
+    records: list[dict[str, Any]] = []
+    seen_sellers: set[str] = set()
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        title, seller = item.get("title"), item.get("seller")
+        if not isinstance(title, str) or not isinstance(seller, str):
+            continue
+        seller = " ".join(seller.split())
+        if not (2 <= len(seller) <= 65) or _UNSAFE.search(seller) or not (query_terms <= _product_tokens(title)):
+            continue
+        if seller in seen_sellers:
+            continue
+        seen_sellers.add(seller)
+        rec: dict[str, Any] = {
+            "seller": seller,
+            "title": " ".join(title.split()),
+        }
+        for target_key, source_keys in (
+            ("price", ("price", "price_text", "unit_price")),
+            ("city", ("city", "province", "location")),
+            ("phone", ("phone", "phone_number", "tel", "mobile")),
+            ("min_order", ("min_order", "moq")),
+        ):
+            for source_key in source_keys:
+                cleaned = _clean_optional_text(item.get(source_key))
+                if cleaned:
+                    rec[target_key] = cleaned
+                    break
+        if "ready_to_ship" in item:
+            rec["ready_to_ship"] = bool(item["ready_to_ship"])
+        records.append(rec)
+    return tuple(records)
+
+
 def result_answer(
     tool: str, query: str, result: dict[str, Any], *, direct_sellers: bool = False
 ) -> tuple[str, tuple[str, ...]] | None:
@@ -176,26 +241,8 @@ def result_answer(
     if not results:
         return "توی نتایج جست‌وجو فروشنده‌ای پیدا نکردم. اگه اسم دیگه‌ای برای محصول هست، بفرمایید.", ()
 
-    def product_tokens(text: str) -> set[str]:
-        text = normalize(text)
-        for alias, canonical in _PRODUCT_ALIASES.items():
-            text = re.sub(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", canonical, text)
-        for alias, canonical in _BILINGUAL_TECH_ALIASES.items():
-            text = re.sub(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", canonical, text)
-        return set(text.split())
-
-    query_terms = product_tokens(query)
-    sellers: list[str] = []
-    for item in results:
-        if not isinstance(item, dict):
-            continue
-        title, seller = item.get("title"), item.get("seller")
-        if not isinstance(title, str) or not isinstance(seller, str):
-            continue
-        seller = " ".join(seller.split())
-        if 2 <= len(seller) <= 65 and not _UNSAFE.search(seller) and query_terms <= product_tokens(title):
-            if seller not in sellers:
-                sellers.append(seller)
+    records = extract_supplier_records(query, result)
+    sellers = [rec["seller"] for rec in records]
     if not sellers:
         return None
     if direct_sellers:
@@ -213,28 +260,59 @@ def result_answer(
     return f"برای این محصول {count} فروشنده پیدا کردم. می‌خواید اسمشون رو بگم؟", tuple(sellers)
 
 
-def followup_reply(transcript: str, sellers: tuple[str, ...], last_answer: str) -> str:
+def followup_reply(
+    transcript: str,
+    sellers: tuple[str, ...],
+    last_answer: str,
+    *,
+    records: tuple[dict[str, Any], ...] = (),
+) -> str:
     text = normalize(transcript)
+    effective_sellers = sellers or tuple(
+        r["seller"] for r in records if isinstance(r, dict) and isinstance(r.get("seller"), str)
+    )
     if re.fullmatch(r"(?:لطفا )?(?:دوباره بگو|تکرار کن|دوباره بگید|یه بار دیگه بگید|تکرار کنید)", text):
         return last_answer
     confirms_offer = "?" not in transcript and "؟" not in transcript and bool(re.fullmatch(
         r"(?:(?:بله|آره|اره|آری)(?: بفرمایید| بگو| بگید)?|بفرمایید|بگو|بگید)(?: لطفا)?",
         text,
     ))
-    if len(sellers) > 3 and (
+    if len(effective_sellers) > 3 and (
         re.fullmatch(r"(?:لطفا )?(?:بقیه|بقیه شون|ادامه|ادامه شو)(?: رو)?(?: بگو| بگید| بفرمایید)?", text)
         or (
             "بقیه شون رو هم بگم" in normalize(last_answer)
             and confirms_offer
         )
     ):
-        return f"بقیه فروشنده‌ها اینا هستن: {' و '.join(sellers[3:])}."
-    if sellers and "می خواید اسمش" in normalize(last_answer) and (
+        return f"بقیه فروشنده‌ها اینا هستن: {' و '.join(effective_sellers[3:])}."
+    if effective_sellers and "می خواید اسمش" in normalize(last_answer) and (
         confirms_offer or re.fullmatch(r"اسمشون رو بگو(?: لطفا)?", text)
     ):
-        return f"اسم فروشنده{'‌ها' if len(sellers) > 1 else ''} اینه: {' و '.join(sellers)}."
+        return f"اسم فروشنده{'‌ها' if len(effective_sellers) > 1 else ''} اینه: {' و '.join(effective_sellers)}."
     match = re.fullmatch(r"(?:لطفا )?(?:گزینه |فروشنده )?([^ ]+)(?: رو)?(?: بگو| بگید| بفرمایید)?", text)
     index = _RESULT_WORDS.get(match[1]) if match else None
-    if index is not None and index < len(sellers):
-        return f"اسم این فروشنده {sellers[index]} هست."
+    if index is not None and index < len(effective_sellers):
+        return f"اسم این فروشنده {effective_sellers[index]} هست."
+
+    if records:
+        ordinal = r"(?:گزینه |فروشنده )?(?:اولی|دومی|سومی|اول|دوم|سوم|یک|دو|سه|۱|۲|۳)"
+        field = r"(?:شماره(?: تماس| تلفن)?|شمارش|شمارشه|تلفن(?:ش|ه)?|قیمت(?:ش|ه)?|کدوم شهر(?:ه)?|کدام شهر(?:ه)?|شهر(?:ش|ه)?|کجا(?:ست)?)"
+        request = r"(?: رو| را)?(?: چنده| چقدره| چیه| هست| است| بگو| بگید| بفرمایید)?"
+        polite = r"(?:لطفا )?"
+        end = r"(?: لطفا)?"
+        match = re.fullmatch(rf"{polite}(?P<field>{field})(?: (?P<which>{ordinal}))?{request}{end}", text)
+        if match is None:
+            match = re.fullmatch(rf"{polite}(?P<which>{ordinal}) (?P<field>{field}){request}{end}", text)
+        if match:
+            which = match["which"]
+            index = _RESULT_WORDS.get(which.split()[-1]) if which else (0 if len(records) == 1 else None)
+            if index is not None and index < len(records):
+                rec = records[index]
+                detail = match["field"]
+                if detail.startswith(("شم", "تلفن")) and rec.get("phone"):
+                    return f"شماره تماس {rec['seller']} اینه: {rec['phone']}."
+                if detail.startswith("قیمت") and rec.get("price"):
+                    return f"قیمت ثبت‌شده برای {rec['seller']} {rec['price']} هست."
+                if rec.get("city") and not detail.startswith(("شم", "تلفن", "قیمت")):
+                    return f"{rec['seller']} در {rec['city']} هست."
     return ""

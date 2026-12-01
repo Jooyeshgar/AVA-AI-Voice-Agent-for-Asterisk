@@ -1449,7 +1449,9 @@ class StreamingPlaybackManager:
                         caller_voice_ended_at=spoken_part.caller_voice_ended_at,
                     )
                     stream_info["spoken_playback"] = playback
-                spoken_part.playback = playback
+                if spoken_part.playback is None:
+                    spoken_part.output_start = offset - len(processed_chunk)
+                    spoken_part.playback = playback
                 spoken_part.converted_source_bytes += len(chunk)
                 spoken_part.output_end = offset
             if stream_info.get('greeting_media_guard'):

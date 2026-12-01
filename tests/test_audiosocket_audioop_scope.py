@@ -436,3 +436,196 @@ def test_is_pipeline_barge_speech_passes_dc_centered_audio_to_vad(monkeypatch):
     assert Engine._is_pipeline_barge_speech(s, pcm, 8000, raw_rms, 450) is True
     assert len(seen) == 1
     assert abs(audioop.avg(seen[0], 2)) <= 1
+
+
+@pytest.mark.asyncio
+async def test_adaptive_noise_floor_suppresses_steady_background_noise(monkeypatch):
+    e, s, queue = live_pipeline_playback(monkeypatch)
+    e.config.barge_in.pipeline_live_energy_threshold = 450
+    e.config.barge_in.pipeline_adaptive_noise_floor_enabled = True
+    e.config.barge_in.pipeline_adaptive_noise_floor_multiplier = 2.2
+    e.config.barge_in.pipeline_adaptive_noise_floor_max_threshold = 1800
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    e.streaming_playback_manager.active_streams[s.call_id] = {
+        "stream_id": "s1",
+        "playback_type": "pipeline-tts",
+    }
+    await e.session_store.upsert_call(s)
+
+    # The detector identifies the calibration sound as background.
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: False)
+    # Warm up noise floor during initial protection window at AC RMS 350 -> floor*2.2 = 770.
+    s.tts_started_ts = time.time()
+    for _ in range(12):
+        await e._audiosocket_handle_audio("ingress", biased_frame(350, 0))
+    assert s.vad_state["pipeline_noise_floor"].threshold(450) == 770
+    # Even if the detector now calls the same background speech, the energy gate holds.
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    # Exit protection window; steady 500 AC RMS noise is >= 450 base but < 770 adaptive threshold.
+    s.tts_started_ts = time.time() - 5.0
+    for _ in range(30):
+        await e._audiosocket_handle_audio("ingress", biased_frame(500, 0))
+    e._apply_barge_in_action.assert_not_awaited()
+    assert queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_farewell_barge_in_disabled_ignores_speech_during_farewell(monkeypatch):
+    e, s, queue = live_pipeline_playback(monkeypatch)
+    e.config.barge_in.pipeline_farewell_barge_in_enabled = False
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    e.streaming_playback_manager.active_streams[s.call_id] = {
+        "stream_id": "farewell-1",
+        "playback_type": "pipeline-tts-farewell",
+    }
+    await e.session_store.upsert_call(s)
+
+    for _ in range(30):
+        await e._audiosocket_handle_audio("ingress", biased_frame(1400, 0))
+    e._apply_barge_in_action.assert_not_awaited()
+    assert s.barge_in_candidate_ms == 0
+    assert queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_soft_finish_sentence_on_barge_forwards_preroll(monkeypatch):
+    import asyncio
+    from src.pipelines.live_turn import SpokenPart, SpokenPlayback
+
+    e, s, queue = live_pipeline_playback(monkeypatch)
+    e.config.barge_in.pipeline_live_energy_threshold = 650
+    e.config.barge_in.pipeline_live_finish_sentence_on_barge = True
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    monkeypatch.setattr(engine_module, "PIPELINE_STT_SAMPLE_RATE_HZ", 8000)
+    part = SpokenPart(
+        "جمله", source_bytes=320, converted_source_bytes=320, output_end=320,
+        complete=True, playback=SpokenPlayback(sent_bytes=160),
+    )
+    s.vad_state["pipeline_active_sentence"] = ("s1", part)
+    e.streaming_playback_manager.is_stream_active = lambda call, stream: stream == "s1"
+    barge_ev = asyncio.Event()
+    s.vad_state["pipeline_barge_event"] = barge_ev
+    e.streaming_playback_manager.active_streams[s.call_id] = {
+        "stream_id": "s1",
+        "playback_type": "pipeline-tts",
+    }
+    await e.session_store.upsert_call(s)
+
+    for _ in range(20):
+        await e._audiosocket_handle_audio("ingress", biased_frame(1200, 0))
+    assert barge_ev.is_set()
+    assert s.vad_state.get("pipeline_barge_soft_draining") is True
+    assert "pipeline_barge_preroll" not in s.vad_state
+    e._apply_barge_in_action.assert_not_awaited()
+    assert b"".join(queue.get_nowait() for _ in range(queue.qsize())) == biased_frame(1200, 0).payload * 20
+
+
+@pytest.mark.asyncio
+async def test_soft_barge_keeps_forwarding_during_playback_token_release(monkeypatch):
+    e, s, queue = live_pipeline_playback(monkeypatch)
+    await e.session_store.upsert_call(s)
+    monkeypatch.setattr(engine_module, "PIPELINE_STT_SAMPLE_RATE_HZ", 8000)
+    frame = biased_frame(1200, 0)
+    s.vad_state.update({
+        "pipeline_barge_started": s.tts_started_ts,
+        "pipeline_barge_soft_draining": True,
+    })
+    for _ in range(10):
+        await e._audiosocket_handle_audio("ingress", frame)
+    s.audio_capture_enabled = True  # Simulate playback ungating before the dialog's handoff.
+    for _ in range(10):
+        await e._audiosocket_handle_audio("ingress", frame)
+    e._apply_barge_in_action.assert_not_awaited()
+    assert b"".join(queue.get_nowait() for _ in range(queue.qsize())) == frame.payload * 20
+    assert s.vad_state["pipeline_barge_soft_draining"]
+    assert "pipeline_barge_preroll" not in s.vad_state
+
+
+@pytest.mark.asyncio
+async def test_typing_interrupts_immediately_with_finish_sentence_enabled(monkeypatch):
+    e, s, queue = live_pipeline_playback(monkeypatch)
+    e.config.barge_in.pipeline_live_energy_threshold = 650
+    e.config.barge_in.pipeline_live_finish_sentence_on_barge = True
+    monkeypatch.setattr(engine_module, "PIPELINE_STT_SAMPLE_RATE_HZ", 8000)
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    e.streaming_playback_manager.active_streams[s.call_id] = {
+        "stream_id": "typing", "playback_type": "pipeline-tts",
+    }
+    await e.session_store.upsert_call(s)
+
+    frame = biased_frame(1200, 0)
+    for _ in range(20):
+        await e._audiosocket_handle_audio("ingress", frame)
+
+    e._apply_barge_in_action.assert_awaited_once()
+    assert "pipeline_barge_soft_draining" not in s.vad_state
+    assert b"".join(queue.get_nowait() for _ in range(queue.qsize())) == frame.payload * 20
+
+
+@pytest.mark.asyncio
+async def test_noise_calibration_does_not_train_on_early_caller_speech(monkeypatch):
+    e, s, _ = live_pipeline_playback(monkeypatch)
+    e.config.barge_in.pipeline_live_energy_threshold = 450
+    e.config.barge_in.pipeline_adaptive_noise_floor_enabled = True
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    await e.session_store.upsert_call(s)
+
+    s.tts_started_ts = time.time()
+    for rms in (400, 700):
+        for _ in range(12):
+            await e._audiosocket_handle_audio("ingress", biased_frame(rms, 0))
+    floor = s.vad_state["pipeline_noise_floor"]
+    assert floor.threshold(450) == 450
+
+    s.tts_started_ts = time.time() - 3
+    for _ in range(30):
+        await e._audiosocket_handle_audio("ingress", biased_frame(700, 0))
+    e._apply_barge_in_action.assert_awaited_once()
+    assert floor.threshold(450) == 450
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_talkdetect_respects_farewell_barge_setting(monkeypatch, enabled):
+    e, s, _ = live_pipeline_playback(monkeypatch)
+    e.config.barge_in.pipeline_farewell_barge_in_enabled = enabled
+    s.tts_started_ts = time.time() - 4.0
+    e.streaming_playback_manager.active_streams[s.call_id] = {
+        "stream_id": "farewell", "playback_type": "pipeline-tts-farewell",
+    }
+    e._no_input_note_activity = AsyncMock()
+    await e.session_store.upsert_call(s)
+
+    await e._handle_channel_talking_started({"channel": {"id": s.caller_channel_id}})
+
+    assert e._apply_barge_in_action.await_count == int(enabled)
+
+
+@pytest.mark.asyncio
+async def test_stt_wait_cue_keeps_silence_clock_and_forwards_a_resumed_onset(monkeypatch):
+    import asyncio
+
+    e, s, queue = live_pipeline_playback(monkeypatch)
+    monkeypatch.setattr(engine_module, "PIPELINE_STT_SAMPLE_RATE_HZ", 8000)
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    cue = {"speech": b"", "cancelled": asyncio.Event()}
+    s.vad_state["pipeline_stt_cue"] = cue
+    e.streaming_playback_manager.active_streams[s.call_id] = {
+        "stream_id": "cue", "playback_type": "pipeline-stt-ack",
+    }
+    await e.session_store.upsert_call(s)
+
+    noise = biased_frame(120, 0)
+    await e._audiosocket_handle_audio("ingress", noise)
+    assert queue.get_nowait() == bytes(len(noise.payload))
+    e._apply_barge_in_action.assert_not_awaited()
+
+    speech = biased_frame(1000, 0)
+    for _ in range(2):
+        await e._audiosocket_handle_audio("ingress", speech)
+        assert queue.get_nowait() == bytes(len(speech.payload))
+    await e._audiosocket_handle_audio("ingress", speech)
+
+    e._apply_barge_in_action.assert_awaited_once()
+    assert cue["cancelled"].is_set()
+    assert queue.get_nowait() == speech.payload * 3

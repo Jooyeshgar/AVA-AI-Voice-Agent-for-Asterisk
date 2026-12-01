@@ -2,9 +2,24 @@
 
 import audioop
 from dataclasses import dataclass
+import math
 import re
 
 from .jev_routes import normalize
+
+
+def ac_rms(pcm: bytes) -> tuple[int, int, int]:
+    """Return ``(raw_rms, dc_offset, ac_rms)`` for 16-bit signed mono PCM."""
+    if not pcm or len(pcm) < 2:
+        return 0, 0, 0
+    usable = pcm[: len(pcm) - (len(pcm) & 1)]
+    try:
+        raw = audioop.rms(usable, 2)
+        dc = audioop.avg(usable, 2)
+    except Exception:
+        return 0, 0, 0
+    ac = math.isqrt(max(0, raw * raw - dc * dc))
+    return raw, dc, ac
 
 
 @dataclass
@@ -23,6 +38,10 @@ class SpokenPart:
     output_end: int = 0
     complete: bool = False
     playback: SpokenPlayback | None = None
+    output_start: int = 0
+
+    def started(self) -> bool:
+        return self.playback is not None and self.playback.sent_bytes > self.output_start
 
     def heard(self) -> bool:
         return bool(
@@ -43,7 +62,7 @@ class SpokenChunk(bytes):
         return chunk
 
 
-def spoken_command(text: str) -> str | None:
+def spoken_command(text: str, *, has_pending_reply: bool = False) -> str | None:
     text = normalize(text)
     # Polite fillers never change the intent of a short command.
     text = re.sub(r"(?:^| )(?:لطفا|لطفاً|جان)(?= |$)", " ", text)
@@ -59,6 +78,12 @@ def spoken_command(text: str) -> str | None:
     if re.fullmatch(
         r"(?:خب )?(?:ادامه(?: بده| بدید| بدهید| بدین)?|ادامه (?:ش|اش) رو (?:بگو|بگید)|"
         r"بقیه(?: ش| اش)? رو (?:بگو|بگید)|بقیه(?: ش| اش)?|بفرمایید ادامه بدید)(?: چی شد)?",
+        text,
+    ):
+        return "resume"
+    if has_pending_reply and re.fullmatch(
+        r"(?:خب )?(?:بفرمایید|بگو|بگید|بگویید|چی شد|"
+        r"(?:صدات(?:ون)? )?قطع شد(?:ی|ید|ین)?|صدات(?:ون)? رفت|الو|بله بفرمایید)",
         text,
     ):
         return "resume"
@@ -148,14 +173,24 @@ def keyboard_wait_pcm(pcm: bytes, sample_rate: int) -> bytes:
 
 
 def recovery_due(
-    now: float, *, last_voice: float, last_barge: float, stt_started: float | None,
+    now: float,
+    *,
+    last_voice: float,
+    last_barge: float,
+    stt_started: float | None,
+    has_pending_reply: bool = False,
+    stt_pending: bool = False,
 ) -> bool:
     # The utterance endpoint and final cloud transcription consume this
     # interval together. A running utterance request owns the decision.
     idle = now - max(last_voice, last_barge)
-    if idle < 4.0:
+    min_idle = 2.0 if has_pending_reply else 4.0
+    max_idle = 8.0 if has_pending_reply else 12.0
+    if idle < min_idle:
         return False
-    return stt_started is None or now - stt_started < 0.12 or idle >= 12.0
+    if idle >= max_idle:
+        return True
+    return not stt_pending and (stt_started is None or now - stt_started < 0.12)
 
 
 def speech_text(text: str) -> str:
@@ -180,6 +215,52 @@ _PERSIAN_NUMBER_TAIL_RE = re.compile(
     r"هزار|میلیون|میلیارد|تومان|تومن|ریال"
     r")$"
 )
+
+
+class AdaptiveNoiseFloor:
+    """Tracks background AC RMS noise and raises barge thresholds adaptively."""
+
+    def __init__(
+        self,
+        *,
+        multiplier: float = 2.2,
+        max_boost_rms: int = 1800,
+        min_samples: int = 8,
+        alpha_up: float = 0.06,
+        alpha_down: float = 0.15,
+        ceiling_rms: int = 1200,
+    ) -> None:
+        self.multiplier = float(multiplier)
+        self.max_boost_rms = int(max_boost_rms)
+        self.min_samples = int(min_samples)
+        self.alpha_up = float(alpha_up)
+        self.alpha_down = float(alpha_down)
+        self.ceiling_rms = int(ceiling_rms)
+        self._floor: float = 0.0
+        self._samples: int = 0
+
+    @property
+    def floor_rms(self) -> int:
+        return int(round(self._floor)) if self._samples > 0 else 0
+
+    def observe_background(self, rms: int) -> None:
+        sample = min(max(0, int(rms)), self.ceiling_rms)
+        if self._samples == 0:
+            self._floor = float(sample)
+        else:
+            alpha = self.alpha_up if sample > self._floor else self.alpha_down
+            self._floor = self._floor + alpha * (sample - self._floor)
+        self._samples += 1
+
+    def threshold(self, base_threshold: int) -> int:
+        base = int(base_threshold)
+        if self._samples < self.min_samples:
+            return base
+        adaptive = min(
+            int(round(self._floor * self.multiplier)),
+            max(base, self.max_boost_rms),
+        )
+        return max(base, adaptive)
 
 
 class AcousticBargeClassifier:

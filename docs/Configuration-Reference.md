@@ -111,11 +111,14 @@ requires its farewell decision and the agent's hangup tool permission before
 taking the farewell route for phrases such as `خدافظ` and `بدرود`. With
 `direct_sellers` enabled, AVA names matching advertisers without implying
 stock. For live Jev searches, `options.llm.jev_fast_faq.search_ack`
-can specify a list of prerecorded `wavs` and a `delay_ms` from 100 to 2000.
+can specify a list of prerecorded `wavs` and a `delay_ms` from 0 to 2000.
 The agent must have filler enabled and permission for the lookup. AVA rotates
-the clips while the decision and lookup run and avoids a second spoken cue
-when the tool starts. With typing enabled, short keyboard bursts start after
-at least 1.2 seconds of search wait and stop when the answer is ready.
+the clips while the decision and lookup run. Set `pending_wavs` to short,
+neutral clips for live AudioSocket turns with local VAD while the STT adapter
+reports that cloud transcription is pending. Caller speech interrupts this
+clip, and a completed cue also covers the wait before a search. With typing
+enabled, short keyboard bursts start after at least 1.2 seconds of search wait
+and stop when the answer is ready.
 
 Set `options.stt.telephone_live_turns: true` for a streaming-downstream
 AudioSocket pipeline that uses the Persian Voice Server's chunked transcription
@@ -502,6 +505,15 @@ Controls interruption of TTS playback when the caller speaks.
 - barge_in.pipeline_min_ms: 80–250 ms. Pipeline-only (local file playback) minimum talk duration before triggering barge-in.
 - barge_in.pipeline_energy_threshold: 200–1200. Pipeline-only RMS threshold (more sensitive than full-agent mode).
 - barge_in.pipeline_live_energy_threshold: 100–10000 (optional). RMS threshold override for `telephone_live_turns` pipelines; when unset, defaults to `min(pipeline_energy_threshold, 450)`.
+- barge_in.pipeline_farewell_barge_in_enabled: true/false (default `true`). Allows caller barge-in during `pipeline-tts-farewell` playback; set `false` to prevent mid-farewell interruptions.
+- barge_in.pipeline_live_finish_sentence_on_barge: true/false (default `false`). For live AudioSocket turns with local VAD and sentence-by-sentence TTS, prepares a complete sentence or clip before playback. On barge-in, finishes that audio while forwarding caller speech to STT immediately. Cues, typing, and other playback paths use immediate interruption.
+- barge_in.pipeline_adaptive_noise_floor_enabled: true/false (default `false`). Tracks background AC RMS noise on `telephone_live_turns` and adapts the effective barge-in threshold between the base threshold and `pipeline_adaptive_noise_floor_max_threshold`.
+- barge_in.pipeline_adaptive_noise_floor_multiplier: 1.0–6.0 (default `2.2`). Multiplier applied to the tracked noise floor when `pipeline_adaptive_noise_floor_enabled` is true.
+- barge_in.pipeline_adaptive_noise_floor_max_threshold: 200–10000 (default `1800`). Upper clamp for the adaptive noise-floor barge-in threshold.
+- barge_in.pipeline_live_barge_soft_min_ms: 80–2000 (default `320`). Minimum voiced duration (ms) before assertive speech triggers barge-in in `AcousticBargeClassifier`.
+- barge_in.pipeline_live_barge_sustained_ms: 120–3000 (default `520`). Sustained speech duration (ms) that triggers barge-in regardless of assertive peak checks.
+- barge_in.pipeline_live_barge_assertive_rms: 100–10000 (default `950`). Base time-weighted RMS level required to treat speech as assertive barge-in.
+- barge_in.pipeline_live_barge_assertive_peak_rms: 100–15000 (default `1500`). Base peak frame RMS level required (for >= 40 ms) to treat speech as assertive barge-in.
 - barge_in.pipeline_talk_detect_enabled: true/false. Pipeline-only; uses Asterisk `TALK_DETECT` (ARI `ChannelTalkingStarted`) to trigger barge-in during channel playback.
 - barge_in.pipeline_talk_detect_silence_ms: 800–2000. Pipeline-only; `TALK_DETECT(set)` silence window.
 - barge_in.pipeline_talk_detect_talking_threshold: 1–32768 (default 256). Pipeline-only; global Asterisk `TALK_DETECT(set)` DSP magnitude threshold. Audio profiles can override it with `profiles.<name>.talk_detect_talking_threshold`; `wideband_pcm_16k` uses the live-validated value 1000 to reject wideband playback echo while retaining caller barge-in.

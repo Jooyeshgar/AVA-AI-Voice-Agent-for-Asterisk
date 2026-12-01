@@ -413,3 +413,82 @@ def test_resume_command_handles_interruption_question_without_capturing_full_inq
     assert spoken_command("خب ادامه بده چی شد") == "resume"
     assert spoken_command("ادامه بدید چی شد") == "resume"
     assert spoken_command("چی شد؟ چرا قطع شدی؟") is None
+
+
+def test_ac_rms_handles_dc_ac_and_degenerate_inputs():
+    import struct
+    from src.pipelines.live_turn import ac_rms
+
+    assert ac_rms(b"") == (0, 0, 0)
+    assert ac_rms(b"\x01") == (0, 0, 0)
+    pure_dc = struct.pack("<160h", *([-859] * 160))
+    assert ac_rms(pure_dc) == (859, -859, 0)
+    dc_plus_ac = struct.pack("<hh", -859 + 400, -859 - 400) * 80
+    raw, dc, ac = ac_rms(dc_plus_ac)
+    assert dc == -859
+    assert raw > 900
+    assert abs(ac - 400) <= 3
+    assert ac_rms(dc_plus_ac + b"\x7f") == (raw, dc, ac)
+
+
+def test_adaptive_noise_floor_warms_up_tracks_and_caps():
+    from src.pipelines.live_turn import AdaptiveNoiseFloor
+
+    tracker = AdaptiveNoiseFloor(multiplier=2.2, max_boost_rms=1200, min_samples=4)
+    assert tracker.floor_rms == 0
+    for _ in range(3):
+        tracker.observe_background(400)
+    assert tracker.threshold(650) == 650  # below min_samples warmup
+    tracker.observe_background(400)
+    assert tracker.floor_rms == 400
+    assert tracker.threshold(650) == 880  # 400 * 2.2 = 880 > 650
+
+    quiet = AdaptiveNoiseFloor(multiplier=2.2, max_boost_rms=1800, min_samples=4)
+    for _ in range(8):
+        quiet.observe_background(150)
+    assert quiet.threshold(650) == 650
+
+    capped = AdaptiveNoiseFloor(multiplier=2.2, max_boost_rms=1200, min_samples=4, ceiling_rms=1500)
+    for _ in range(200):
+        capped.observe_background(1500)
+    assert capped.threshold(650) == 1200
+
+
+def test_spoken_command_pending_reply_prompts_and_faster_recovery():
+    from src.pipelines.live_turn import recovery_due
+
+    for prompt in (
+        "بفرمایید",
+        "خب بفرمایید لطفا",
+        "بگو",
+        "بگید",
+        "بگویید",
+        "چی شد",
+        "قطع شد",
+        "قطع شدی",
+        "صدات قطع شد",
+        "صداتون قطع شد",
+        "صدات رفت",
+        "صداتون رفت",
+        "الو",
+        "بله بفرمایید",
+    ):
+        assert spoken_command(prompt, has_pending_reply=False) is None
+        assert spoken_command(prompt, has_pending_reply=True) == "resume"
+
+    assert spoken_command("چی شد؟ چرا قطع شدی؟", has_pending_reply=True) is None
+    assert recovery_due(12.5, last_voice=10.0, last_barge=9.0, stt_started=None, has_pending_reply=False) is False
+    assert recovery_due(12.5, last_voice=10.0, last_barge=9.0, stt_started=None, has_pending_reply=True) is True
+    assert recovery_due(12.5, last_voice=10.0, last_barge=9.0, stt_started=10.2, has_pending_reply=True) is False
+    assert recovery_due(11.5, last_voice=10.0, last_barge=9.0, stt_started=None, has_pending_reply=True) is False
+    assert recovery_due(19.0, last_voice=10.0, last_barge=9.0, stt_started=12.0, has_pending_reply=True) is True
+
+
+def test_recovery_waits_for_a_polled_stt_final_up_to_the_existing_deadline():
+    from src.pipelines.live_turn import recovery_due
+
+    assert not recovery_due(15, last_voice=10, last_barge=10, stt_started=None, stt_pending=True)
+    assert not recovery_due(15, last_voice=10, last_barge=10, stt_started=14.99,
+                            stt_pending=True, has_pending_reply=True)
+    assert recovery_due(18, last_voice=10, last_barge=10, stt_started=None,
+                        stt_pending=True, has_pending_reply=True)

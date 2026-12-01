@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Preserve caller audio until AudioSocket's optional sentence drain finishes
+  after an interruption.
+- Keep Persian interruption recovery from asking the caller to repeat while
+  their final transcription is still pending.
 - Add configurable `barge_in.pipeline_live_energy_threshold` (`650` in local config)
   with DC-offset removal across AudioSocket, ExternalMedia, and WebRTC VAD checks
   so line DC bias and minor handset noise do not trigger mid-sentence cutoffs.

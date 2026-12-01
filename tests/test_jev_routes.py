@@ -283,11 +283,14 @@ def test_openai_stt_adapter_partial_pop_and_clear(app_config):
         pcm = b"\x00\x01" * 1600
         t1 = await adapter.transcribe("c1", pcm, 16000, {})
         assert t1 == ""
+        assert adapter.has_pending_final("c1")
+        assert not adapter.has_pending_final("c2")
         assert adapter.pop_partial("c1") == "کلسیم کلراید دارین"
         assert adapter.pop_partial("c1") == ""
 
         t2 = await adapter.transcribe("c1", pcm, 16000, {})
         assert t2 == "کلسیم کلراید دارین"
+        assert not adapter.has_pending_final("c1")
         assert adapter.pop_partial("c1") == ""
         await adapter.close_call("c1")
 
@@ -727,3 +730,84 @@ async def test_mcp_base_cache_slices_limit_and_handles_timeout_and_shield_cancel
         await mgr.stop()
     finally:
         loop.set_exception_handler(prev_handler)
+
+
+def test_extract_supplier_records_filters_dedups_and_answers_detail_followups():
+    from src.pipelines.jev_routes import extract_supplier_records, followup_reply
+
+    payload = {
+        "status": "success",
+        "result": {
+            "structuredContent": {
+                "query": "کلسیم کلراید",
+                "results": [
+                    {
+                        "title": "کلسیم کلراید گرانول",
+                        "seller": "فروشنده الف",
+                        "price": "۴۵ هزار تومان",
+                        "city": "اصفهان",
+                        "phone": "03132121091",
+                        "ready_to_ship": True,
+                    },
+                    {
+                        "title": "کلسیم کلراید صنعتی",
+                        "seller": "فروشنده الف",
+                        "price": "تکراری",
+                    },
+                    {
+                        "title": "فسفات کلسیم نامرتبط",
+                        "seller": "فروشنده بی‌ربط",
+                    },
+                    {
+                        "title": "کلسیم کلراید ۹۶ درصد",
+                        "seller": "فروشنده ب",
+                        "city": "تهران",
+                    },
+                ],
+            },
+            "isError": False,
+        },
+    }
+    records = extract_supplier_records("کلسیم کلراید", payload)
+    assert len(records) == 2
+    assert records[0]["seller"] == "فروشنده الف"
+    assert records[0]["phone"] == "03132121091"
+    assert records[0]["city"] == "اصفهان"
+    assert records[0]["price"] == "۴۵ هزار تومان"
+    assert records[0]["ready_to_ship"] is True
+    assert records[1]["seller"] == "فروشنده ب"
+
+    sellers = tuple(r["seller"] for r in records)
+    assert followup_reply("شماره اولی رو بگو", sellers, "", records=records) == (
+        "شماره تماس فروشنده الف اینه: 03132121091."
+    )
+    assert followup_reply("قیمت اولی چنده؟", sellers, "", records=records) == (
+        "قیمت ثبت‌شده برای فروشنده الف ۴۵ هزار تومان هست."
+    )
+    assert followup_reply("دومی کدوم شهره؟", sellers, "", records=records) == (
+        "فروشنده ب در تهران هست."
+    )
+    # Missing requested field falls through cleanly to LLM
+    assert followup_reply("شماره دومی چنده؟", sellers, "", records=records) == ""
+    assert followup_reply("قیمت دومی چنده؟", sellers, "", records=records) == ""
+
+
+def test_supplier_detail_fast_path_requires_an_unambiguous_affirmative_request():
+    from src.pipelines.jev_routes import followup_reply
+
+    sellers = ("فروشنده الف", "فروشنده ب")
+    records = (
+        {"seller": sellers[0], "price": "۱۰ هزار تومان"},
+        {"seller": sellers[1], "phone": "02112345678", "price": "۲۰ هزار تومان", "city": "شیراز"},
+    )
+    for phrase in (
+        "شماره دومی رو نگو",
+        "قیمت ارسال دومی چنده؟",
+        "قیمت دومی و هزینه ارسال رو بگید",
+        "تلفن دومی رو لازم ندارم",
+        "قیمت دومی چنده؟ شهرش رو هم بگید",
+    ):
+        assert followup_reply(phrase, sellers, "", records=records) == "", phrase
+    assert "02112345678" in followup_reply("لطفاً شماره تماس گزینه دومی رو بگید", sellers, "", records=records)
+    assert "شیراز" in followup_reply("دومی کدوم شهره؟", sellers, "", records=records)
+    assert followup_reply("قیمت دومی چنده؟", (), "") == ""

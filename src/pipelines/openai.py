@@ -177,6 +177,7 @@ class OpenAISTTAdapter(STTComponent):
         self._session: Optional[aiohttp.ClientSession] = None
         self._default_timeout = float(self._pipeline_defaults.get("request_timeout_sec", provider_config.response_timeout_sec))
         self._last_partial_by_call: Dict[str, str] = {}
+        self._pending_final_calls: set[str] = set()
 
     async def start(self) -> None:
         logger.debug(
@@ -189,13 +190,18 @@ class OpenAISTTAdapter(STTComponent):
         if self._session and not self._session.closed:
             await self._session.close()
         self._session = None
+        self._last_partial_by_call.clear()
+        self._pending_final_calls.clear()
 
     async def open_call(self, call_id: str, options: Dict[str, Any]) -> None:
         await self._ensure_session()
 
     async def close_call(self, call_id: str) -> None:
         self._last_partial_by_call.pop(call_id, None)
-        return
+        self._pending_final_calls.discard(call_id)
+
+    def has_pending_final(self, call_id: str) -> bool:
+        return call_id in self._pending_final_calls
 
     def pop_partial(self, call_id: str) -> str:
         return self._last_partial_by_call.pop(call_id, "")
@@ -359,11 +365,14 @@ class OpenAISTTAdapter(STTComponent):
 
         resp_fmt = (merged.get("response_format") or "json").lower()
         transcript = self._parse_transcript(body, response_format=resp_fmt)
+        self._pending_final_calls.discard(call_id)
         if transcript:
             self._last_partial_by_call.pop(call_id, None)
         elif resp_fmt == "json":
             try:
                 payload_json = json.loads(body.decode("utf-8"))
+                if isinstance(payload_json, dict) and payload_json.get("stt_pending") is True:
+                    self._pending_final_calls.add(call_id)
                 partial = payload_json.get("partial") if isinstance(payload_json, dict) else None
                 if isinstance(partial, str) and partial.strip():
                     self._last_partial_by_call[call_id] = partial.strip()

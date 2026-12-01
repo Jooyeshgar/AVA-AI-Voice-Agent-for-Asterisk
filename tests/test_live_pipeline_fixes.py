@@ -204,7 +204,8 @@ async def test_no_input_processing_cleared_when_turn_returns_early(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("allow_tool", [False, True])
-async def test_speculative_mcp_prefetch_respects_agent_tool_allowlist(monkeypatch, allow_tool):
+@pytest.mark.parametrize("final", [False, True])
+async def test_speculative_mcp_prefetch_respects_agent_tool_allowlist(monkeypatch, allow_tool, final):
     engine = _build_engine(monkeypatch, overlap=True)
     partial_done = asyncio.Event()
 
@@ -218,8 +219,10 @@ async def test_speculative_mcp_prefetch_respects_agent_tool_allowlist(monkeypatc
         async def transcribe(self, call_id, audio_pcm16, sample_rate_hz, options):
             self.calls += 1
             if self.calls == 1:
-                self._last_partial_by_call[call_id] = "کلسیم کلراید دارین؟"
                 partial_done.set()
+                if final:
+                    return "کلسیم کلراید دارین؟"
+                self._last_partial_by_call[call_id] = "کلسیم کلراید دارین؟"
             return ""
 
         def pop_partial(self, call_id):
@@ -650,5 +653,200 @@ async def test_agent_replace_hangup_policy_guards_jev_quick_farewell(monkeypatch
         )
     finally:
         if not runner.done():
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_continuation", [False, True])
+async def test_soft_barge_finishes_only_the_audible_sentence(monkeypatch, tool_continuation):
+    engine = _build_engine(monkeypatch)
+    engine.config.barge_in.pipeline_live_finish_sentence_on_barge = True
+    playback = engine.streaming_playback_manager = _FakePlaybackManager()
+    stt = _ResultStreamingStubSTT()
+    tts_started = asyncio.Event()
+    release_tts = asyncio.Event()
+
+    class SentenceLLM(LLMComponent):
+        supports_streaming = True
+
+        def __init__(self):
+            self._pending_tool_calls_by_call = {}
+
+        async def generate(self, call_id, transcript, context, options):
+            return LLMResponse(text="", tool_calls=[])
+
+        async def generate_stream(self, call_id, transcript, context, options):
+            if tool_continuation and transcript:
+                self._pending_tool_calls_by_call[call_id] = [
+                    {"id": "t1", "name": "mcp_jooyeshgar_search_suppliers", "parameters": {"query": "الف"}},
+                ]
+                return
+            yield "جمله اول. جمله دوم. "
+            await asyncio.Future()
+
+    class SentenceTTS(TTSComponent):
+        async def synthesize(self, call_id, text, options):
+            if "اول" in text:
+                yield b"prefix"
+                tts_started.set()
+                await release_tts.wait()
+                yield b"tail"
+            else:
+                yield b"next sentence"
+
+    call_id = "soft-barge-sentence"
+    session = CallSession(call_id=call_id, caller_channel_id=call_id)
+    session.pipeline_name = "p10"
+    session.context_name = "receptionist"
+    session.tool_runtime_registry = ToolRegistry.isolated()
+    session.tool_runtime_registry.register_instance(_DummyTool("mcp_jooyeshgar_search_suppliers"))
+    res = _StubResolution(
+        stt_adapter=stt, llm_adapter=SentenceLLM(), tts_adapter=SentenceTTS(),
+        stt_options={"streaming": True, "telephone_live_turns": True},
+    )
+    monkeypatch.setattr(engine.pipeline_orchestrator, "get_pipeline", lambda *a, **k: res)
+    monkeypatch.setattr(engine.transport_orchestrator, "get_context_config", lambda *a, **k: SimpleNamespace(
+        prompt=None, greeting=None, tools=["mcp_jooyeshgar_search_suppliers"],
+        disable_global_in_call_tools=[], tool_wait_ux=None,
+    ))
+    await engine.session_store.upsert_call(session)
+    engine._pipeline_forced[call_id] = True
+    engine._pipeline_queues[call_id] = asyncio.Queue()
+    engine._pipeline_transcript_queues[call_id] = asyncio.Queue()
+
+    runner = asyncio.create_task(engine._pipeline_runner(call_id))
+    try:
+        async with asyncio.timeout(3):
+            await stt.started.wait()
+            await stt.results.put("درخواست آزمایشی")
+            await tts_started.wait()
+            assert "pipeline_active_sentence" not in session.vad_state
+            if not tool_continuation:
+                assert playback.active_streams[call_id]["queue"].empty()
+            release_tts.set()
+            while "pipeline_active_sentence" not in session.vad_state:
+                await asyncio.sleep(0.01)
+            queue = playback.active_streams[call_id]["queue"]
+            first = await queue.get()
+            assert first == b"prefixtail"
+            assert queue.empty()
+            part = first.spoken_part
+            part.playback = SpokenPlayback(sent_bytes=6)
+            part.converted_source_bytes = len(first)
+            part.output_end = len(first)
+            assert part.started() and not part.heard()
+
+            session.vad_state["pipeline_barge_soft_draining"] = True
+            session.vad_state["pipeline_barge_epoch"] = 1
+            session.vad_state["pipeline_barge_event"].set()
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(queue.get(), timeout=0.05)
+            part.playback.sent_bytes = len(first)
+            while call_id in playback.active_streams:
+                await asyncio.sleep(0)
+            await engine._pipeline_queues[call_id].put(None)
+            await runner
+        assert [m["content"] for m in session.conversation_history if m["role"] == "assistant"] == ["جمله اول."]
+        assert "pipeline_active_sentence" not in session.vad_state
+        assert "pipeline_barge_soft_draining" not in session.vad_state
+    finally:
+        if not runner.done():
+            release_tts.set()
+            stt.results.put_nowait(None)
+            engine._pipeline_queues[call_id].put_nowait(None)
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("exact_lookup", [False, True])
+async def test_supplier_followup_uses_ordinals_only_for_verified_spoken_order(monkeypatch, streaming, exact_lookup):
+    engine = _build_engine(monkeypatch, overlap=streaming)
+    engine.streaming_playback_manager = _FakePlaybackManager()
+    stt = _ResultStreamingStubSTT()
+    detail_routed_to_llm = asyncio.Event()
+    search = "کلسیم کلراید دارید؟" if exact_lookup else "درخواست آزمایشی"
+    detail = "قیمت اولی چنده؟"
+    heard_order = "فروشنده الف و فروشنده ب" if exact_lookup else "فروشنده ب و فروشنده الف"
+    heard_price = "۱۰ هزار" if exact_lookup else "بیست هزار"
+    tool_name = "mcp_jooyeshgar_search_suppliers"
+
+    class ReorderingLLM(LLMComponent):
+        supports_streaming = streaming
+
+        def __init__(self):
+            self._pending_tool_calls_by_call = {}
+
+        async def generate(self, call_id, transcript, context, options):
+            if transcript == search:
+                return LLMResponse(text="", tool_calls=[
+                    {"id": "t1", "name": tool_name, "parameters": {"query": "کلسیم کلراید"}},
+                ])
+            if transcript == detail:
+                detail_routed_to_llm.set()
+                return LLMResponse(text="قیمت ثبت‌شده بیست هزار تومان است.", tool_calls=[])
+            return LLMResponse(text="فروشنده ب و فروشنده الف. ", tool_calls=[])
+
+        async def generate_stream(self, call_id, transcript, context, options):
+            answer = await self.generate(call_id, transcript, context, options)
+            if answer.tool_calls:
+                self._pending_tool_calls_by_call[call_id] = answer.tool_calls
+            if answer.text:
+                yield answer.text
+
+    class FastTTS(TTSComponent):
+        async def synthesize(self, call_id, text, options):
+            yield b"\xfe" * 320
+
+    registry = ToolRegistry.isolated()
+    registry.register_instance(_DummyTool(tool_name, {
+        "status": "success",
+        "result": {"structuredContent": {
+            "query": "کلسیم کلراید",
+            "results": [
+                {"title": "کلسیم کلراید", "seller": "فروشنده الف", "price": "۱۰ هزار تومان"},
+                {"title": "کلسیم کلراید", "seller": "فروشنده ب", "price": "۲۰ هزار تومان"},
+            ],
+        }},
+    }))
+    session = CallSession(call_id="ranked-suppliers", caller_channel_id="ranked-suppliers")
+    call_id = session.call_id
+    session.pipeline_name = "p10"
+    session.context_name = "receptionist"
+    session.tool_runtime_registry = registry
+    res = _StubResolution(
+        stt_adapter=stt, llm_adapter=ReorderingLLM(), tts_adapter=FastTTS(),
+        stt_options={"streaming": True, "telephone_live_turns": True},
+        llm_options={"jev_fast_faq": {"search": True, "direct_sellers": True}},
+    )
+    monkeypatch.setattr(engine.pipeline_orchestrator, "get_pipeline", lambda *a, **k: res)
+    monkeypatch.setattr(engine.transport_orchestrator, "get_context_config", lambda *a, **k: SimpleNamespace(
+        prompt=None, greeting=None, tools=[tool_name],
+        disable_global_in_call_tools=[], tool_wait_ux=None,
+    ))
+    await engine.session_store.upsert_call(session)
+    engine._pipeline_forced[call_id] = True
+    engine._pipeline_queues[call_id] = asyncio.Queue()
+    engine._pipeline_transcript_queues[call_id] = asyncio.Queue()
+
+    runner = asyncio.create_task(engine._pipeline_runner(call_id))
+    try:
+        async with asyncio.timeout(3):
+            await stt.started.wait()
+            await stt.results.put(search)
+            while not any(heard_order in (m["content"] or "") for m in session.conversation_history):
+                await asyncio.sleep(0.01)
+            await stt.results.put(detail)
+            while not any(heard_price in (m["content"] or "") for m in session.conversation_history):
+                await asyncio.sleep(0.01)
+            await engine._pipeline_queues[call_id].put(None)
+            await runner
+        assert detail_routed_to_llm.is_set() is not exact_lookup
+    finally:
+        if not runner.done():
+            stt.results.put_nowait(None)
+            engine._pipeline_queues[call_id].put_nowait(None)
             runner.cancel()
             await asyncio.gather(runner, return_exceptions=True)
