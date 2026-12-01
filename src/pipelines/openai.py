@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import json
 import re
 import time
@@ -38,6 +39,9 @@ from ..tools.registry import tool_registry
 from ..tools.telephony.hangup_policy import text_contains_end_call_intent
 
 logger = get_logger(__name__)
+_JEV_DECISIONS_URL_VAR: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "jev_decisions_url", default=None
+)
 
 
 # Shared helpers -----------------------------------------------------------------
@@ -365,7 +369,8 @@ class OpenAISTTAdapter(STTComponent):
                     self._last_partial_by_call[call_id] = partial.strip()
             except Exception:
                 pass
-        logger.info(
+        log_fn = logger.info if transcript else logger.debug
+        log_fn(
             "OpenAI STT transcript received",
             call_id=call_id,
             request_id=request_id,
@@ -490,6 +495,17 @@ class _ChatToolMarkupFilter:
         result = "".join(spoken)
         self.has_text |= bool(result.strip())
         return result
+
+    def flush(self) -> str:
+        if not self._pending:
+            return ""
+        tail = self._pending
+        self._pending = ""
+        if self._inside:
+            self._note_tool_body(tail)
+            return ""
+        self.has_text |= bool(tail.strip())
+        return tail
 
     def farewell_if_needed(self, transcript: str) -> str:
         # Return voice text only. The engine owns call termination and checks caller intent.
@@ -646,7 +662,7 @@ class OpenAILLMAdapter(LLMComponent):
                     tool_calls = message.get("tool_calls") or []
                     if merged["strip_tool_call_markup"]:
                         markup = _ChatToolMarkupFilter()
-                        content = markup.feed(content)
+                        content = markup.feed(content) + markup.flush()
                         if not tool_calls:
                             content += markup.farewell_if_needed(transcript)
                     
@@ -785,7 +801,7 @@ class OpenAILLMAdapter(LLMComponent):
             return False
         return text == "فعلا" or bool(re.search(
             r"\b(?:خدا *حافظ|خدافظ|خدا *نگه *دار|بدرود|به امید دیدار|مزاحم *نمی *شم|"
-            r"کاری *ندارم|سوالی *ندارم|امری *نیست|همین *بود|زحمت *کشیدید|لطف *کردید|روز *خوش)\b",
+            r"کاری *ندارم|سوالی *ندارم|امری *نیست|همین *بود|روز *خوش)\b",
             text,
         ))
 
@@ -811,7 +827,7 @@ class OpenAILLMAdapter(LLMComponent):
         # Search queries are extracted locally and used only when Jev agrees on the route.
         default_cfg = self._pipeline_defaults.get("jev_fast_faq")
         decisions_url = (
-            getattr(self, "_current_jev_decisions_url", None)
+            _JEV_DECISIONS_URL_VAR.get()
             or (default_cfg.get("decisions_url") if isinstance(default_cfg, dict) else None)
             or "https://openrouter.ai/api/alpha/decisions"
         )
@@ -935,11 +951,15 @@ class OpenAILLMAdapter(LLMComponent):
 
             api_key = self._compose_options(options)["api_key"]
             cfg_url = config.get("decisions_url") if isinstance(config, dict) else None
-            self._current_jev_decisions_url = (
+            resolved_url = (
                 cfg_url.strip() if isinstance(cfg_url, str) and cfg_url.strip() else None
             )
             stream_first = asyncio.create_task(anext(normal_stream, None))
-            decision = asyncio.create_task(self._choose_jev_faq(transcript, api_key, replies, candidate))
+            url_token = _JEV_DECISIONS_URL_VAR.set(resolved_url)
+            try:
+                decision = asyncio.create_task(self._choose_jev_faq(transcript, api_key, replies, candidate))
+            finally:
+                _JEV_DECISIONS_URL_VAR.reset(url_token)
             try:
                 await asyncio.wait({stream_first, decision}, return_when=asyncio.FIRST_COMPLETED)
                 if not stream_first.done():
@@ -1066,10 +1086,14 @@ class OpenAILLMAdapter(LLMComponent):
                     except json.JSONDecodeError:
                         continue
 
-            if markup is not None and not _tool_call_accum:
-                farewell = markup.farewell_if_needed(transcript)
-                if farewell:
-                    yield farewell
+            if markup is not None:
+                flushed = markup.flush()
+                if flushed:
+                    yield flushed
+                if not _tool_call_accum:
+                    farewell = markup.farewell_if_needed(transcript)
+                    if farewell:
+                        yield farewell
 
             # Parse accumulated tool calls
             if _tool_call_accum:

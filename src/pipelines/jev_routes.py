@@ -9,6 +9,11 @@ _MARKS = str.maketrans("يكى", "یکی")
 _PRODUCT_END = r"(?:موجود\s+(?:دارید|دارین|داری|هست|هستش|دارینش)|داریدش|دارید|دارین|دارینش|داری|موجوده|موجود هست|هستش|پیدا میشه|پیدا می شه|می خوام|میخوام|می خواهم|میخواهم|می خواستم|میخواستم|لازم دارم|نیاز دارم|احتیاج دارم)"
 _SUPPLIER = r"(?:ت[اأ]مین کننده|فروشنده)(?:\s+(?:برای|ی|ای))?"
 _BROAD_PRODUCTS = {"محصول", "کالا", "کلسیم", "دستگاه", "قطعه", "مواد صنعتی", "مواد شیمیایی"}
+_NON_PRODUCT_NOUNS = frozenset({
+    "اطلاعات", "اطلاعاتی", "خبر", "خبری", "سوال", "سوالی",
+    "پیشنهاد", "پیشنهادی", "توضیح", "توضیحی", "توضیحات",
+    "آدرس", "آدرسی", "کمک", "کمکی", "وقت", "وقتی", "تخفیف", "تخفیفی",
+})
 _RESULT_WORDS = {"اولی": 0, "دومی": 1, "سومی": 2, "اول": 0, "دوم": 1, "سوم": 2, "یک": 0, "دو": 1, "سه": 2,
                  "۱": 0, "۲": 1, "۳": 2}
 _CLEANUP = re.compile(r"[\u064b-\u065f\u0670]")
@@ -106,11 +111,13 @@ def search_candidate(
         product = match["product"].strip()
         min_words = 2 if idx_pat == 3 else 1
         if not min_words <= len(product.split()) <= 7 or re.search(
-            r"^(?:این|اون|آن|همون|همین|چی|چیزی|یه|یک|نبود|نیست|شما|ممنون)(?:\s|$)|\b(?:را|رو|من|دنبال)\b", product
+            r"^(?:این|اون|آن|همون|همین|چی|چیزی|یه|یک|نبود|نیست|شما|ممنون|نه)(?:\s|$)|\b(?:را|رو|من|دنبال)\b", product
         ):
             return None
         if catalog_aliases:
             product = canonical_product(product)
+        if product in _NON_PRODUCT_NOUNS:
+            return None
         if product in _BROAD_PRODUCTS or (catalog_aliases and product in _AMBIGUOUS_PRODUCTS):
             return "clarify_product", product
         return SUPPLIERS, product

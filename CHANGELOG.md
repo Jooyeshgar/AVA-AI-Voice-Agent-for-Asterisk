@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Add configurable `barge_in.pipeline_live_energy_threshold` (`650` in local config)
+  with DC-offset removal across AudioSocket, ExternalMedia, and WebRTC VAD checks
+  so line DC bias and minor handset noise do not trigger mid-sentence cutoffs.
+- Enforce Agent tool allowlists on speculative MCP prefetches, slice cached
+  base-query MCP results for narrower `limit` follow-ups, and prevent unhandled
+  exceptions or hung timeouts on shielded inflight MCP tasks.
+- Fix live pipeline state bugs: isolate per-call Jev `decisions_url` via `contextvars`,
+  flush trailing `_ChatToolMarkupFilter` buffers, prevent multi-tool `early_ack_tail`
+  reuse, clear `NoInputWatchdog` processing on early returns, avoid duplicate user
+  history on serial fallback interruption, record tool-continuation turn latencies and
+  `agent_hangup` outcome, honor Agent `replace` hangup policies on Jev farewells,
+  and reduce per-frame μ-law fast-path / empty-STT log spam to debug.
 - Require fresh speech evidence for each Persian pipeline playback and reject
   broadband hiss, isolated peaks and unconfirmed AudioSocket packet formats
   during barge-in.

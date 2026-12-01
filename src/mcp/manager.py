@@ -124,6 +124,43 @@ class MCPClientManager:
         while len(self._cache) > _MCP_CACHE_MAX:
             self._cache.popitem(last=False)
 
+    @staticmethod
+    def _consume_task_exception(task: asyncio.Task) -> None:
+        if not task.cancelled():
+            task.exception()
+
+    @staticmethod
+    def _slice_cached_result(payload: Any, limit: int) -> Optional[Dict[str, Any]]:
+        if not isinstance(payload, dict) or payload.get("isError") or payload.get("is_error"):
+            return None
+        sc = payload.get("structuredContent")
+        if not isinstance(sc, dict):
+            return None
+        list_key = None
+        items = None
+        for candidate_key in ("results", "faqs"):
+            val = sc.get(candidate_key)
+            if isinstance(val, list):
+                list_key = candidate_key
+                items = val
+                break
+        if list_key is None or items is None or len(items) < limit:
+            return None
+        out = copy.deepcopy(payload)
+        out["structuredContent"][list_key] = out["structuredContent"][list_key][:limit]
+        content = out.get("content")
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                    try:
+                        parsed = json.loads(item["text"])
+                    except Exception:
+                        continue
+                    if isinstance(parsed, dict) and isinstance(parsed.get(list_key), list):
+                        parsed[list_key] = parsed[list_key][:limit]
+                        item["text"] = json.dumps(parsed, ensure_ascii=False)
+        return out
+
     async def _execute_uncached(
         self,
         *,
@@ -148,7 +185,7 @@ class MCPClientManager:
             _MCP_TOOL_CALLS_TOTAL.labels(server_id, tool_name, "error").inc()
             raise
         finally:
-            if cache_key is not None:
+            if cache_key is not None and self._inflight.get(cache_key) is asyncio.current_task():
                 self._inflight.pop(cache_key, None)
             try:
                 _MCP_TOOL_LATENCY_SECONDS.labels(server_id, tool_name).observe(max(0.0, time.perf_counter() - start))
@@ -164,16 +201,43 @@ class MCPClientManager:
                 timeout_ms=timeout_ms,
             )
 
+        async def _await_shielded(t: asyncio.Task) -> Any:
+            if timeout_ms is not None and timeout_ms > 0:
+                return await asyncio.wait_for(asyncio.shield(t), timeout=timeout_ms / 1000.0)
+            return await asyncio.shield(t)
+
         key = self._cache_key(server_id, tool_name, arguments or {})
         cached = self._get_cached(key)
         if cached is not None:
             logger.info("MCP tool cache hit", server=server_id, tool=tool_name)
             return cached
 
+        if (
+            isinstance(arguments, dict)
+            and set(arguments.keys()) == {"query", "limit"}
+            and type(arguments.get("limit")) is int
+            and arguments["limit"] > 0
+        ):
+            req_limit = arguments["limit"]
+            base_key = self._cache_key(server_id, tool_name, {"query": arguments["query"]})
+            base_cached = self._get_cached(base_key)
+            if base_cached is not None:
+                sliced = self._slice_cached_result(base_cached, req_limit)
+                if sliced is not None:
+                    logger.info("MCP tool cache hit", server=server_id, tool=tool_name)
+                    return sliced
+            base_inflight = self._inflight.get(base_key)
+            if base_inflight is not None and not base_inflight.done():
+                base_res = await _await_shielded(base_inflight)
+                sliced = self._slice_cached_result(base_res, req_limit)
+                if sliced is not None:
+                    logger.info("MCP tool reusing inflight request", server=server_id, tool=tool_name)
+                    return sliced
+
         inflight = self._inflight.get(key)
         if inflight is not None and not inflight.done():
             logger.info("MCP tool reusing inflight request", server=server_id, tool=tool_name)
-            result = await asyncio.shield(inflight)
+            result = await _await_shielded(inflight)
             return copy.deepcopy(result) if isinstance(result, dict) else result
 
         task = asyncio.create_task(
@@ -185,8 +249,10 @@ class MCPClientManager:
                 cache_key=key,
             )
         )
+        task.add_done_callback(self._consume_task_exception)
         self._inflight[key] = task
-        return copy.deepcopy(await asyncio.shield(task))
+        result = await _await_shielded(task)
+        return copy.deepcopy(result) if isinstance(result, dict) else result
 
     def prefetch_tool(
         self,

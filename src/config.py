@@ -1097,6 +1097,7 @@ class BargeInConfig(BaseModel):
     # so we can use a more sensitive detector without colliding with provider-owned VAD.
     pipeline_min_ms: int = Field(default=120)
     pipeline_energy_threshold: int = Field(default=300)
+    pipeline_live_energy_threshold: Optional[int] = Field(default=None)
     # Pipelines: prefer Asterisk-side talk detection (TALK_DETECT) for robust barge-in,
     # because ExternalMedia RTP can be paused/altered during channel playback.
     pipeline_talk_detect_enabled: bool = Field(default=True)
@@ -1133,6 +1134,22 @@ class BargeInConfig(BaseModel):
     # While suppressed, extend the suppression window when provider chunks keep arriving.
     # This prevents "tail resume" if a provider keeps streaming already-generated audio after barge-in.
     provider_output_suppress_chunk_extend_ms: int = Field(default=250)
+
+    @field_validator("pipeline_live_energy_threshold")
+    @classmethod
+    def _validate_pipeline_live_energy_threshold(
+        cls, value: Optional[int]
+    ) -> Optional[int]:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("pipeline_live_energy_threshold must be an integer")
+        parsed = int(value)
+        if not 100 <= parsed <= 10000:
+            raise ValueError(
+                "pipeline_live_energy_threshold must be between 100 and 10000"
+            )
+        return parsed
 
     @field_validator("provider_fallback_min_ms_by_provider")
     @classmethod

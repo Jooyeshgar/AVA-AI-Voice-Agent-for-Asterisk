@@ -364,3 +364,75 @@ async def test_live_pipeline_accepts_a_fresh_interruption_after_cooldown(monkeyp
         await e._audiosocket_handle_audio("ingress", biased_frame(1200, 0))
     e._apply_barge_in_action.assert_awaited_once()
     assert not queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_live_pipeline_subtracts_dc_offset_and_respects_live_threshold(monkeypatch):
+    from src.engine import Engine
+
+    e, s, queue = live_pipeline_playback(monkeypatch)
+    e.config.barge_in.pipeline_live_energy_threshold = 650
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    e._apply_barge_in_action = Engine._apply_barge_in_action.__get__(e)
+    e.streaming_playback_manager.active_streams[s.call_id] = {
+        "stream_id": "s1",
+        "playback_type": "pipeline-tts",
+    }
+    await e.session_store.upsert_call(s)
+
+    # Heavy DC offset (-859) with sub-threshold AC amplitude (400) has raw RMS ~947,
+    # but AC RMS 400 < 650, so it must NOT trigger barge-in or accumulate candidate ms.
+    for _ in range(30):
+        await e._audiosocket_handle_audio("ingress", biased_frame(400, -859))
+    e.streaming_playback_manager.stop_streaming_playback.assert_not_awaited()
+    assert s.barge_in_candidate_ms == 0
+    assert queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_live_pipeline_live_threshold_650_rejects_600_and_accepts_700(monkeypatch):
+    from src.engine import Engine
+
+    e, s, queue = live_pipeline_playback(monkeypatch)
+    e.config.barge_in.pipeline_live_energy_threshold = 650
+    monkeypatch.setattr(engine_module, "PIPELINE_STT_SAMPLE_RATE_HZ", 8000)
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    e._apply_barge_in_action = Engine._apply_barge_in_action.__get__(e)
+    e.streaming_playback_manager.active_streams[s.call_id] = {
+        "stream_id": "s1",
+        "playback_type": "pipeline-tts",
+    }
+    await e.session_store.upsert_call(s)
+
+    for _ in range(30):
+        await e._audiosocket_handle_audio("ingress", biased_frame(600, 0))
+    e.streaming_playback_manager.stop_streaming_playback.assert_not_awaited()
+    assert queue.empty()
+
+    for _ in range(26):  # 520ms sustained speech at 700 RMS >= 650 threshold
+        await e._audiosocket_handle_audio("ingress", biased_frame(700, 0))
+    e.streaming_playback_manager.stop_streaming_playback.assert_awaited_once_with(s.call_id)
+    assert not queue.empty()
+
+
+def test_is_pipeline_barge_speech_passes_dc_centered_audio_to_vad(monkeypatch):
+    from src.engine import Engine
+
+    seen = []
+
+    class FakeVad:
+        def __init__(self, mode):
+            self.mode = mode
+
+        def is_speech(self, pcm, sample_rate):
+            seen.append(pcm)
+            return True
+
+    monkeypatch.setattr(engine_module, "WEBRTC_VAD_AVAILABLE", True)
+    monkeypatch.setattr(engine_module, "webrtcvad", SimpleNamespace(Vad=FakeVad))
+    s = SimpleNamespace(vad_state={"pipeline_live_turns": True})
+    pcm = struct.pack("<160h", *[int(-859 + 2000 * math.sin(2 * math.pi * 300 * i / 8000)) for i in range(160)])
+    raw_rms = audioop.rms(pcm, 2)
+    assert Engine._is_pipeline_barge_speech(s, pcm, 8000, raw_rms, 450) is True
+    assert len(seen) == 1
+    assert abs(audioop.avg(seen[0], 2)) <= 1

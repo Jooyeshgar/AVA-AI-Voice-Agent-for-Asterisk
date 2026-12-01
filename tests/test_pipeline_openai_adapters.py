@@ -630,3 +630,57 @@ async def test_jev_quick_faq_races_normal_response_and_keeps_fallback(winner):
         assert decision_cancelled.is_set()
     if winner == "search":
         assert not decision_started.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("text", ["قیمت <", "سلام &", "بخش < ۱۰۰"])
+async def test_chat_tool_markup_filter_flush_preserves_trailing_prefix(streaming, text):
+    cfg = _build_app_config()
+    if streaming:
+        content = _SSEStream([{"choices": [{"delta": {"content": ch}}]} for ch in text])
+        fake = _FakeStreamingSession(content)
+    else:
+        fake = _FakeSession(json.dumps({"choices": [{"message": {"content": text}}]}).encode("utf-8"))
+    adapter = OpenAILLMAdapter(
+        "openai_llm",
+        cfg,
+        OpenAIProviderConfig(**cfg.providers["openai"]),
+        {"strip_tool_call_markup": True},
+        session_factory=lambda: fake,
+    )
+    if streaming:
+        out = "".join([chunk async for chunk in adapter.generate_stream("test", "سلام", {}, {})])
+    else:
+        res = await adapter.generate("test", "سلام", {}, {})
+        out = res.text
+    assert out == text
+
+
+@pytest.mark.asyncio
+async def test_openai_stt_logs_empty_at_debug_and_text_at_info(monkeypatch):
+    from unittest.mock import Mock
+    import src.pipelines.openai as openai_mod
+
+    app_config = _build_app_config()
+    provider_config = OpenAIProviderConfig(**app_config.providers["openai"])
+    log = Mock()
+    monkeypatch.setattr(openai_mod, "logger", log)
+
+    empty_session = _FakeSession(json.dumps({"text": ""}).encode("utf-8"))
+    adapter = OpenAISTTAdapter(
+        "openai_stt",
+        app_config,
+        provider_config,
+        {},
+        session_factory=lambda: empty_session,
+    )
+    await adapter.start()
+    assert await adapter.transcribe("c1", b"\x00\x10" * 160, 16000, {}) == ""
+    assert any(c.args and c.args[0] == "OpenAI STT transcript received" for c in log.debug.call_args_list)
+    assert not any(c.args and c.args[0] == "OpenAI STT transcript received" for c in log.info.call_args_list)
+
+    log.reset_mock()
+    adapter._session = _FakeSession(json.dumps({"text": "سلام"}).encode("utf-8"))
+    assert await adapter.transcribe("c1", b"\x00\x10" * 160, 16000, {}) == "سلام"
+    assert any(c.args and c.args[0] == "OpenAI STT transcript received" for c in log.info.call_args_list)

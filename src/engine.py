@@ -12670,10 +12670,18 @@ class Engine:
                     except Exception:
                         frame_ms = 20
                     if live_turns:
-                        # Real handset speech sits near 450-1500 rms with syllable dips;
-                        # 900 missed most of it. VAD confirmation below still rejects noise.
-                        threshold = min(threshold, 450)
-                    speech_candidate = energy >= threshold
+                        live_override = getattr(cfg, "pipeline_live_energy_threshold", None)
+                        threshold = int(live_override) if live_override is not None else min(threshold, 450)
+                        try:
+                            dc = audioop.avg(pcm_bytes, 2)
+                            effective_energy = math.isqrt(max(0, energy * energy - dc * dc))
+                        except Exception:
+                            dc = 0
+                            effective_energy = energy
+                    else:
+                        dc = 0
+                        effective_energy = energy
+                    speech_candidate = effective_energy >= threshold
                     confirm_speech = live_turns or bool(session.vad_state.get("pipeline_barge_confirm_speech"))
                     if speech_candidate and confirm_speech:
                         speech_candidate = self._is_pipeline_barge_speech(
@@ -12692,7 +12700,7 @@ class Engine:
                                 session.barge_start_ts = now
                             except Exception:
                                 session.barge_start_ts = 0.0
-                        cls_decision = classifier.feed(speech_candidate, energy, frame_ms)
+                        cls_decision = classifier.feed(speech_candidate, effective_energy, frame_ms)
                         session.barge_in_candidate_ms = classifier.voiced_ms
                         if cls_decision == "backchannel_ignored":
                             session.barge_in_candidate_ms = 0
@@ -12701,7 +12709,7 @@ class Engine:
                                 "Acoustic backchannel ignored during TTS",
                                 call_id=caller_channel_id,
                                 source="audiosocket",
-                                rms=energy,
+                                rms=effective_energy,
                             )
                             return
                     else:
@@ -12758,6 +12766,11 @@ class Engine:
                                     session.barge_start_ts = 0.0
                             except Exception:
                                 pass
+                            triggered_voiced_ms = (
+                                classifier.voiced_ms
+                                if classifier is not None
+                                else int(getattr(session, "barge_in_candidate_ms", 0) or 0)
+                            )
                             await self._apply_barge_in_action(
                                 caller_channel_id,
                                 source="local_vad",
@@ -12768,7 +12781,16 @@ class Engine:
                             session.barge_in_candidate_ms = 0
                             session.audio_capture_enabled = True
                             session.vad_state.pop("pipeline_barge_preroll", None)
-                            logger.info("🎧 BARGE-IN (AudioSocket/pipeline) triggered", call_id=caller_channel_id)
+                            logger.info(
+                                "🎧 BARGE-IN (AudioSocket/pipeline) triggered",
+                                call_id=caller_channel_id,
+                                rms=effective_energy,
+                                raw_rms=energy,
+                                dc_offset=dc,
+                                threshold=threshold,
+                                voiced_ms=triggered_voiced_ms,
+                                tts_elapsed_ms=tts_elapsed_ms,
+                            )
                         except Exception:
                             logger.error("Error triggering AudioSocket pipeline barge-in", call_id=caller_channel_id, exc_info=True)
                     else:
@@ -14183,9 +14205,9 @@ class Engine:
         dc = audioop.avg(pcm, 2)
         if rms * rms - dc * dc < threshold * threshold:
             return False
+        centered = audioop.bias(pcm, 2, -dc) if dc else pcm
         live_turns = session.vad_state.get("pipeline_live_turns") is True
         if live_turns:
-            centered = audioop.bias(pcm, 2, -dc) if dc else pcm
             # Broadband hiss can look voiced to WebRTC even at steady levels.
             # Ignore frames dominated by sample-to-sample sign changes.
             if audioop.cross(centered, 2) * 5 >= len(centered):
@@ -14196,7 +14218,7 @@ class Engine:
                 if detector is None:
                     detector = webrtcvad.Vad(1 if live_turns else 2)
                     session.vad_state["pipeline_barge_vad"] = detector
-                return bool(detector.is_speech(pcm, sample_rate))
+                return bool(detector.is_speech(centered, sample_rate))
         if not live_turns:
             return True
         if not WEBRTC_VAD_AVAILABLE:
@@ -14207,7 +14229,7 @@ class Engine:
         if framed is None:
             framed = UpstreamSpeechEvidence(mode=1, min_voiced_fraction=0.5)
             session.vad_state["pipeline_barge_reframed_vad"] = framed
-        return framed.observe(pcm, sample_rate) is True
+        return framed.observe(centered, sample_rate) is True
 
     def _resolve_barge_in_min_ms(
         self,
@@ -14855,9 +14877,17 @@ class Engine:
                         energy = 0
                     threshold = int(getattr(cfg, "pipeline_energy_threshold", 0) or getattr(cfg, "energy_threshold", 1000))
                     if live_turns_em:
-                        threshold = min(threshold, 450)
+                        live_override = getattr(cfg, "pipeline_live_energy_threshold", None)
+                        threshold = int(live_override) if live_override is not None else min(threshold, 450)
+                        try:
+                            dc_em = audioop.avg(pcm_16k, 2)
+                            effective_energy = math.isqrt(max(0, energy * energy - dc_em * dc_em))
+                        except Exception:
+                            effective_energy = energy
+                    else:
+                        effective_energy = energy
                     frame_ms = 20
-                    speech_candidate = energy >= threshold
+                    speech_candidate = effective_energy >= threshold
                     use_acoustic_cls = (
                         live_turns_em and getattr(session, "conversation_state", None) != "greeting"
                     )
@@ -14877,7 +14907,7 @@ class Engine:
                                 session.barge_start_ts = now
                             except Exception:
                                 session.barge_start_ts = 0.0
-                        cls_decision = classifier.feed(speech_candidate, energy, frame_ms)
+                        cls_decision = classifier.feed(speech_candidate, effective_energy, frame_ms)
                         session.barge_in_candidate_ms = classifier.voiced_ms
                         if cls_decision == "backchannel_ignored":
                             session.barge_in_candidate_ms = 0
@@ -14885,7 +14915,7 @@ class Engine:
                                 "Acoustic backchannel ignored during TTS",
                                 call_id=caller_channel_id,
                                 source=source,
-                                rms=energy,
+                                rms=effective_energy,
                             )
                             return
                     else:
@@ -18586,7 +18616,8 @@ class Engine:
                             partial = pipeline.stt_adapter.pop_partial(call_id)
                             if partial:
                                 from .pipelines.jev_routes import search_candidate
-                                jev_cfg = (pipeline.llm_options or {}).get("jev_fast_faq")
+                                jev_cfg = (llm_options or {}).get("jev_fast_faq") or (pipeline.llm_options or {}).get("jev_fast_faq")
+                                authorized_tools = set((llm_options or {}).get("tools") or ())
                                 if isinstance(jev_cfg, dict) and jev_cfg.get("search") is True:
                                     cand = search_candidate(
                                         partial,
@@ -18595,6 +18626,7 @@ class Engine:
                                     if (
                                         cand
                                         and cand[0] in ("mcp_jooyeshgar_search_suppliers", "mcp_jooyeshgar_search_faqs")
+                                        and cand[0] in authorized_tools
                                         and cand != last_speculative_query
                                         and getattr(self, "mcp_manager", None) is not None
                                     ):
@@ -18897,7 +18929,7 @@ class Engine:
                             session.conversation_history = list(conversation_history)
                             await self.session_store.upsert_call(session)
                         await self._terminate_call_after_audio(
-                            call_id, reason=reason, audio_already_drained=True,
+                            call_id, reason=reason, call_outcome="agent_hangup", audio_already_drained=True,
                         )
 
                     response_text = ""
@@ -19633,7 +19665,13 @@ class Engine:
                         else:
                             hangup_guardrail_enabled = bool(guardrail_cfg)
 
-                    if hangup_guardrail_enabled and tool_calls and any(tc.get("name") == "hangup_call" and tc.get("origin") != "jev_quick_farewell" for tc in tool_calls):
+                    marker_meta = getattr(session, "hangup_marker_policy", None) or {}
+                    enforce_for_jev = (effective_mode == "strict") or (marker_meta.get("strategy") == "replace")
+                    if hangup_guardrail_enabled and tool_calls and any(
+                        tc.get("name") == "hangup_call"
+                        and (enforce_for_jev or tc.get("origin") != "jev_quick_farewell")
+                        for tc in tool_calls
+                    ):
                         normalized_user_text = re.sub(r"\s+", " ", (transcript_text or "").strip().lower())
                         end_markers = (hangup_policy.get("markers") or {}).get("end_call", [])
                         end_markers_source = "global_hangup_policy"
@@ -19822,8 +19860,14 @@ class Engine:
                                     stream_id=stream_id,
                                 )
                                 if live_turns and _serial_part is not None:
-                                    # Persist what was actually heard before interruption.
-                                    await save_spoken([_serial_part], add_user=True)
+                                    if (
+                                        conversation_history
+                                        and conversation_history[-1].get("role") == "assistant"
+                                        and conversation_history[-1].get("content") == response_text
+                                    ):
+                                        conversation_history.pop()
+                                    # Persist only what was actually heard (user turn already added above).
+                                    await save_spoken([_serial_part], add_user=False)
                                 try:
                                     await self.streaming_playback_manager.stop_streaming_playback(call_id)
                                 except Exception:
@@ -19977,6 +20021,7 @@ class Engine:
                             user_input_recorded=True,
                         )
 
+                        tool_turn_latency_recorded = False
                         for tool_call in tool_calls:
                             name = tool_call.get("name")
                             args = tool_call.get("parameters") or {}
@@ -20444,6 +20489,7 @@ class Engine:
                                                 cont_stream_q: Optional[asyncio.Queue] = None
                                                 cont_stream_id: Optional[str] = None
                                                 cont_any_audio = False
+                                                cont_first_tts_ts: Optional[float] = None
                                                 cont_full_text = ""
                                                 cont_sentence_buf = ""
                                                 _CONT_SENTENCE_RE = re.compile(r"[.!?؟؛]\s+")
@@ -20549,7 +20595,7 @@ class Engine:
                                                         await sentence_queues.put(None)
 
                                                 async def _cont_tts_consumer() -> None:
-                                                    nonlocal cont_stream_id, cont_stream_q, cont_any_audio
+                                                    nonlocal cont_stream_id, cont_stream_q, cont_any_audio, early_ack_tail, cont_first_tts_ts, tool_turn_latency_recorded
                                                     while True:
                                                         entry = await sentence_queues.get()
                                                         if entry is None:
@@ -20584,6 +20630,7 @@ class Engine:
                                                                         wait_state["handed_off"] = True
                                                                 if cont_stream_id is None and early_ack_tail is not None:
                                                                     ack_id, ack_queue, play_task, close_task, ack_stop_ev = early_ack_tail
+                                                                    early_ack_tail = None
                                                                     if superseded():
                                                                         if not close_task.done():
                                                                             close_task.cancel()
@@ -20622,6 +20669,19 @@ class Engine:
                                                                     if not cont_stream_id:
                                                                         raise RuntimeError("start_streaming_playback returned no stream_id")
                                                             assert cont_stream_q is not None
+                                                            if cont_first_tts_ts is None:
+                                                                cont_first_tts_ts = time.time()
+                                                                if not _streaming_handled and not tool_turn_latency_recorded:
+                                                                    turn_latency_ms = (cont_first_tts_ts - turn_start_time) * 1000
+                                                                    session.turn_latencies_ms.append(turn_latency_ms)
+                                                                    tool_turn_latency_recorded = True
+                                                                    try:
+                                                                        if t_start is not None:
+                                                                            _TURN_STT_TO_TTS.labels(pipeline_label, provider_label).observe(
+                                                                                max(0.0, cont_first_tts_ts - t_start)
+                                                                            )
+                                                                    except Exception:
+                                                                        pass
                                                             cont_any_audio = True
                                                             if part is not None:
                                                                 tts_chunk = SpokenChunk(tts_chunk, part)
@@ -21087,6 +21147,15 @@ class Engine:
                                             exc_info=True,
                                         )
                             finally:
+                                if early_ack_tail is not None:
+                                    _, _, _ack_play, _ack_close, _ack_stop_ev = early_ack_tail
+                                    early_ack_tail = None
+                                    if superseded():
+                                        _ack_stop_ev.set()
+                                        if not _ack_close.done():
+                                            _ack_close.cancel()
+                                        if not _ack_play.done():
+                                            _ack_play.cancel()
                                 if wait_state is not None and not wait_state.get("handed_off"):
                                     wait_state["stop_ev"].set()
                                     if wait_task is not None and not wait_task.done():
@@ -21157,6 +21226,7 @@ class Engine:
                     finally:
                         if live_turns:
                             session.vad_state.pop("pipeline_barge_event", None)
+                        await self._no_input_note_processing(call_id, False)
                     pending_segments.clear()
 
                 async def schedule_flush() -> None:

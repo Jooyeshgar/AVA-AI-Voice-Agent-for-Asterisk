@@ -523,3 +523,207 @@ def test_pre_jev_cue_only_follows_an_authorized_search(phrase, tools, acked):
     from src.pipelines.jev_routes import can_acknowledge_search
 
     assert can_acknowledge_search(phrase, tools, catalog_aliases=True) is acked
+
+
+def test_non_product_nouns_and_negations_are_rejected():
+    assert search_candidate("اطلاعاتی داری؟", catalog_aliases=True) is None
+    assert search_candidate("نه انکد رفت سایشی میخوام", catalog_aliases=True) is None
+    assert search_candidate("آدرس دارید؟", catalog_aliases=True) is None
+    assert search_candidate("پیشنهادی دارین؟", catalog_aliases=True) is None
+    assert search_candidate("نه منظورم کلرید کلسیم بود", catalog_aliases=True) == (
+        SUPPLIERS,
+        "کلسیم کلراید",
+    )
+
+
+def test_jev_farewell_rejects_mid_call_gratitude():
+    assert OpenAILLMAdapter._is_jev_farewell_candidate("لطف کردید") is False
+    assert OpenAILLMAdapter._is_jev_farewell_candidate("زحمت کشیدید") is False
+
+
+@pytest.mark.asyncio
+async def test_jev_concurrent_calls_do_not_share_decisions_url(app_config):
+    adapter = OpenAILLMAdapter(
+        "openai_llm",
+        app_config,
+        OpenAIProviderConfig(api_key="test-key"),
+        {"jev_fast_faq": {"replies": {"company_name": {"text": "اسم مجموعه‌مون جویشگره."}}}},
+    )
+    posted_urls = []
+    both_started = asyncio.Event()
+
+    class FakeResp:
+        status = 200
+
+        def __init__(self, url):
+            self._url = url
+
+        async def json(self):
+            return {
+                "answers": {
+                    "route": {
+                        "choice": "company_name",
+                        "probabilities": {"company_name": 0.95},
+                    }
+                }
+            }
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeSession:
+        closed = False
+
+        def post(self, url, **kwargs):
+            posted_urls.append(url)
+            if len(posted_urls) == 2:
+                both_started.set()
+            return FakeResp(url)
+
+    adapter._session = FakeSession()
+
+    async def slow_regular(*_args):
+        await asyncio.sleep(0.1)
+        yield "عادی"
+
+    adapter._generate_regular_stream = slow_regular
+
+    async def run_one(url):
+        opts = {"jev_fast_faq": {"decisions_url": url, "replies": {"company_name": {"text": url}}}}
+        return [tok async for tok in adapter.generate_stream(url, "اسم شرکت چیه", {}, opts)]
+
+    res_a, res_b = await asyncio.gather(
+        run_one("http://127.0.0.1:8880/a"),
+        run_one("http://127.0.0.1:8880/b"),
+    )
+    assert set(posted_urls) == {"http://127.0.0.1:8880/a", "http://127.0.0.1:8880/b"}
+    assert res_a == ["http://127.0.0.1:8880/a"]
+    assert res_b == ["http://127.0.0.1:8880/b"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_base_cache_slices_limit_and_handles_timeout_and_shield_cancel():
+    import gc
+    import json
+    from src.config import MCPConfig
+    from src.mcp.manager import MCPClientManager
+
+    calls = []
+    unretrieved_errors = []
+    loop = asyncio.get_running_loop()
+    prev_handler = loop.get_exception_handler()
+
+    def _capture_exc(lp, context):
+        if "Task exception was never retrieved" in str(context.get("message", "")):
+            unretrieved_errors.append(context)
+        if prev_handler:
+            prev_handler(lp, context)
+
+    loop.set_exception_handler(_capture_exc)
+
+    class FakeClient:
+        server_id = "jooyeshgar"
+
+        def __init__(self):
+            self.fail_next = False
+            self.delay = 0.0
+
+        async def stop(self):
+            return None
+
+        async def call_tool(self, *, name: str, arguments: dict, timeout_ms=None):
+            calls.append((name, dict(arguments)))
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            if self.fail_next:
+                raise RuntimeError("boom")
+            items = [{"title": f"محصول {i}", "seller": f"فروشنده {i}"} for i in range(1, 4)]
+            if arguments.get("limit") == 5:
+                items.extend({"title": f"محصول {i}", "seller": f"فروشنده {i}"} for i in range(4, 6))
+            sc = {"query": arguments["query"], "results": items}
+            return {
+                "structuredContent": sc,
+                "content": [{"type": "text", "text": json.dumps(sc, ensure_ascii=False)}],
+                "isError": False,
+            }
+
+    try:
+        client = FakeClient()
+        mgr = MCPClientManager(MCPConfig(enabled=True))
+        mgr._clients["jooyeshgar"] = client
+
+        base_res = await mgr.call_tool(
+            server_id="jooyeshgar",
+            tool_name="search-suppliers",
+            arguments={"query": "کلسیم کلراید"},
+            timeout_ms=5000,
+        )
+        assert len(base_res["structuredContent"]["results"]) == 3
+        assert len(calls) == 1
+
+        # Base-query cache serves limit=2 without another RPC and slices both representations.
+        sliced = await mgr.call_tool(
+            server_id="jooyeshgar",
+            tool_name="search-suppliers",
+            arguments={"query": "کلسیم کلراید", "limit": 2},
+            timeout_ms=5000,
+        )
+        assert len(calls) == 1
+        assert len(sliced["structuredContent"]["results"]) == 2
+        assert len(json.loads(sliced["content"][0]["text"])["results"]) == 2
+
+        # Larger limit=5 than cached 3 items misses cache and fetches from server.
+        larger = await mgr.call_tool(
+            server_id="jooyeshgar",
+            tool_name="search-suppliers",
+            arguments={"query": "کلسیم کلراید", "limit": 5},
+            timeout_ms=5000,
+        )
+        assert len(calls) == 2
+        assert len(larger["structuredContent"]["results"]) == 5
+
+        # Cancelled caller on shielded failing task must not leak unretrieved exceptions.
+        client.delay = 0.05
+        client.fail_next = True
+        t_fail = asyncio.create_task(
+            mgr.call_tool(
+                server_id="jooyeshgar",
+                tool_name="search-suppliers",
+                arguments={"query": "قطعه شکست"},
+                timeout_ms=5000,
+            )
+        )
+        await asyncio.sleep(0.01)
+        t_fail.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_fail
+        await asyncio.sleep(0.08)
+        gc.collect()
+        assert unretrieved_errors == []
+
+        # Stricter timeout on inflight slow task raises TimeoutError cleanly.
+        client.fail_next = False
+        client.delay = 0.2
+        slow_task = asyncio.create_task(
+            mgr.call_tool(
+                server_id="jooyeshgar",
+                tool_name="search-suppliers",
+                arguments={"query": "کند"},
+                timeout_ms=5000,
+            )
+        )
+        await asyncio.sleep(0.01)
+        with pytest.raises(TimeoutError):
+            await mgr.call_tool(
+                server_id="jooyeshgar",
+                tool_name="search-suppliers",
+                arguments={"query": "کند"},
+                timeout_ms=30,
+            )
+        await slow_task
+        await mgr.stop()
+    finally:
+        loop.set_exception_handler(prev_handler)

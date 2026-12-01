@@ -328,6 +328,7 @@ no_input:
 barge_in:
   pipeline_talk_detect_enabled: false
   pipeline_energy_threshold: 1200
+  pipeline_live_energy_threshold: 650
   post_tts_end_protection_ms: 350
   greeting_protection_ms: 1000
 in_call_tools:
@@ -392,6 +393,12 @@ tools:
         - سوالی ندارم
         - امری نیست
         - همین بود
+        - خدافظ
+        - بدرود
+        - خدا نگهدار
+        - به امید دیدار
+        - مزاحم نمیشم
+        - مزاحم نمی‌شم
         - goodbye
         - bye
         - hangup

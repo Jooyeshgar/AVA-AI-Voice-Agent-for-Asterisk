@@ -407,3 +407,9 @@ def test_click_cannot_promote_a_quiet_backchannel_to_a_barge_in():
     for _ in range(6):
         assert classifier.feed(False, 100, 20) == "none"
     assert classifier.feed(False, 100, 20) == "backchannel_ignored"
+
+
+def test_resume_command_handles_interruption_question_without_capturing_full_inquiry():
+    assert spoken_command("خب ادامه بده چی شد") == "resume"
+    assert spoken_command("ادامه بدید چی شد") == "resume"
+    assert spoken_command("چی شد؟ چرا قطع شدی؟") is None
