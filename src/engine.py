@@ -19529,8 +19529,11 @@ class Engine:
                         flush_task = None
                     else:
                         await cancel_flush()
-                    await run_turn(aggregated)
-                    pending_segments.clear()
+                    try:
+                        await run_turn(aggregated)
+                    finally:
+                        pending_segments.clear()
+                        await self._no_input_note_processing(call_id, False)
 
                 async def schedule_flush() -> None:
                     nonlocal flush_task
