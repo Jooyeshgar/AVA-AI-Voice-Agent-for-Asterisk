@@ -1031,6 +1031,10 @@ class StreamingPlaybackManager:
                     except Exception:
                         logger.debug("Streaming metrics update failed", call_id=call_id)
 
+                    info_put = self.active_streams.get(call_id)
+                    if info_put is not None and info_put.get("stop_requested"):
+                        raise asyncio.CancelledError
+
                     # Enqueue provider chunk for downstream processing
                     await jitter_buffer.put(chunk)
                     
@@ -1151,8 +1155,7 @@ class StreamingPlaybackManager:
             )
             stream_info = self.active_streams.get(call_id)
             externally_stopped = bool(
-                cancelling
-                and stream_info is not None
+                stream_info is not None
                 and stream_info.get("stop_requested")
             )
             if externally_stopped:
@@ -2273,7 +2276,7 @@ class StreamingPlaybackManager:
             ):
                 self._resample_states[call_id] = None
                 try:
-                    logger.info(
+                    logger.debug(
                         "🎯 μ-law → PCM16 FAST PATH - Simple decode only",
                         call_id=call_id,
                         chunk_bytes=len(chunk),
