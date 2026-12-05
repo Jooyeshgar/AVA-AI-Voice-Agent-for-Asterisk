@@ -143,3 +143,40 @@ async def test_cloud_only_pipeline_is_not_background_polled(monkeypatch):
     monkeypatch.setattr(orchestrator, "_validate_pipeline_connectivity", should_not_run)
 
     assert await orchestrator.refresh_unhealthy_local_pipelines() == 0
+
+
+@pytest.mark.asyncio
+async def test_loopback_rest_pipeline_recovers_even_with_local_ai_disabled(monkeypatch):
+    import src.pipelines.orchestrator as orch_mod
+    assert orch_mod.__file__.startswith("/tmp/wt_check/"), orch_mod.__file__
+
+    app_config = _build_app_config_with_one_invalid_pipeline()
+    app_config.providers["local"] = {"enabled": False}
+    loopback_entry = SimpleNamespace(stt="openai_stt", llm="openai_llm", tts="openai_tts")
+    local_entry = SimpleNamespace(stt="local_stt", llm="native_llm", tts="local_tts")
+    orchestrator = PipelineOrchestrator(app_config)
+    orchestrator.config.pipelines = {"loopback_stack": loopback_entry, "local_stack": local_entry}
+    orchestrator._started = True
+    orchestrator._pipeline_validation_results = {
+        "loopback_stack": {
+            "healthy": False,
+            "failures": [{"component": "stt", "details": {"endpoint": "http://127.0.0.1:8880/v1/audio/transcriptions", "exception": "Connection refused"}}],
+        },
+        "local_stack": {
+            "healthy": False,
+            "failures": [{"component": "stt", "details": {"endpoint": "ws://127.0.0.1:8765", "exception": "Connection refused"}}],
+        },
+    }
+
+    calls = []
+
+    async def validate_fn(name, entry):
+        calls.append(name)
+        return {"healthy": True, "failures": []}
+
+    monkeypatch.setattr(orchestrator, "_validate_pipeline_connectivity", validate_fn)
+
+    remaining = await orchestrator.refresh_unhealthy_local_pipelines()
+    assert remaining == 0
+    assert calls == ["loopback_stack"]
+    assert orchestrator.pipeline_status()["loopback_stack"]["healthy"] is True
