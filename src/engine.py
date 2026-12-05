@@ -12349,7 +12349,11 @@ class Engine:
                     if tts_elapsed_ms < initial_protect:
                         return
                     try:
-                        energy = audioop.rms(pcm_bytes, 2)
+                        det_pcm = pcm_bytes
+                        dc = audioop.avg(det_pcm, 2)
+                        if dc:
+                            det_pcm = audioop.bias(det_pcm, 2, -dc)
+                        energy = audioop.rms(det_pcm, 2)
                     except Exception:
                         energy = 0
                     threshold = int(getattr(cfg, "pipeline_energy_threshold", 0) or getattr(cfg, "energy_threshold", 1000))
@@ -14444,7 +14448,11 @@ class Engine:
                     if tts_elapsed_ms < initial_protect:
                         return
                     try:
-                        energy = audioop.rms(pcm_16k, 2)
+                        det_pcm_16k = pcm_16k
+                        dc = audioop.avg(det_pcm_16k, 2)
+                        if dc:
+                            det_pcm_16k = audioop.bias(det_pcm_16k, 2, -dc)
+                        energy = audioop.rms(det_pcm_16k, 2)
                     except Exception:
                         energy = 0
                     threshold = int(getattr(cfg, "pipeline_energy_threshold", 0) or getattr(cfg, "energy_threshold", 1000))
