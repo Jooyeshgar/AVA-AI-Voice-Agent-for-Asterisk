@@ -20,7 +20,7 @@ from weakref import WeakValueDictionary
 from collections import deque
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from typing import TYPE_CHECKING, Dict, Any, Optional, List, Set, Tuple, Callable
+from typing import Callable, TYPE_CHECKING, Dict, Any, Optional, List, Set, Tuple, Callable
 
 # Simple audio capture system removed - not used in production
 
@@ -9144,6 +9144,7 @@ class Engine:
         text: str,
         *,
         playback_type: str = "pipeline-tts",
+        on_first_chunk: Optional[Callable[[], None]] = None,
     ) -> Optional[str]:
         """Synthesize one pipeline response onto the call-owned media stream.
 
@@ -9171,11 +9172,19 @@ class Engine:
             source_encoding=source_encoding,
             source_sample_rate=source_rate,
         )
+        first_chunk_emitted = False
         try:
             async for chunk in pipeline.tts_adapter.synthesize(
                 call_id, text, pipeline.tts_options
             ):
                 if chunk:
+                    if not first_chunk_emitted:
+                        first_chunk_emitted = True
+                        if on_first_chunk is not None:
+                            try:
+                                on_first_chunk()
+                            except Exception:
+                                pass
                     await self._put_pipeline_stream_chunk(
                         call_id, stream_id, stream_queue, chunk
                     )
@@ -19094,6 +19103,7 @@ class Engine:
                                         await self._terminate_call_after_audio(
                                             call_id,
                                             reason="pipeline_hangup_call",
+                                            call_outcome="agent_hangup",
                                             audio_already_drained=True,
                                         )
                                         return
@@ -19156,6 +19166,23 @@ class Engine:
                                                         ):
                                                             return
 
+                                                        _cont_latency_recorded = bool(_streaming_handled)
+
+                                                        def _record_cont_latency() -> None:
+                                                            nonlocal _cont_latency_recorded
+                                                            if _cont_latency_recorded:
+                                                                return
+                                                            _cont_latency_recorded = True
+                                                            first_ts = time.time()
+                                                            session.turn_latencies_ms.append((first_ts - turn_start_time) * 1000)
+                                                            try:
+                                                                if t_start is not None:
+                                                                    _TURN_STT_TO_TTS.labels(pipeline_label, provider_label).observe(
+                                                                        max(0.0, first_ts - t_start)
+                                                                    )
+                                                            except Exception:
+                                                                pass
+
                                                         if self._pipeline_tts_uses_streaming(pipeline):
                                                             try:
                                                                 await self._stream_pipeline_tts_text(
@@ -19163,6 +19190,7 @@ class Engine:
                                                                     session,
                                                                     pipeline,
                                                                     response_text,
+                                                                    on_first_chunk=_record_cont_latency,
                                                                 )
                                                             except _PipelinePlaybackInterrupted:
                                                                 logger.info(
@@ -19180,6 +19208,7 @@ class Engine:
                                                                 pipeline.tts_options,
                                                             ):
                                                                 if chunk:
+                                                                    _record_cont_latency()
                                                                     tts_bytes.extend(chunk)
                                                             if tts_bytes:
                                                                 pid = await self.playback_manager.play_audio(
@@ -19388,6 +19417,7 @@ class Engine:
                                                                 await self._terminate_call_after_audio(
                                                                     call_id,
                                                                     reason="pipeline_followup_hangup_call",
+                                                                    call_outcome="agent_hangup",
                                                                     audio_already_drained=True,
                                                                 )
                                                                 return
