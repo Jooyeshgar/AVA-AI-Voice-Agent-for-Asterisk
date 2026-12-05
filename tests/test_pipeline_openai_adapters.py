@@ -519,3 +519,52 @@ async def test_openai_llm_stream_remembers_an_index_first_seen_on_a_known_id(int
     if interleave_other_call:
         expected.append(("call_b", "hangup_call", {}))
     assert [(c["id"], c["name"], c["parameters"]) for c in calls] == expected
+
+
+@pytest.mark.asyncio
+async def test_openai_llm_null_content_and_stt_call_id_and_empty_debug_logging(monkeypatch):
+    import src.pipelines.openai as oai_mod
+    assert oai_mod.__file__.startswith("/tmp/wt_check/"), oai_mod.__file__
+
+    app_config = _build_app_config()
+    provider_config = OpenAIProviderConfig(**app_config.providers["openai"])
+
+    # 1) Tool-only JSON with content=null must coerce to empty string, never None.
+    llm_body = json.dumps({
+        "choices": [{
+            "message": {
+                "content": None,
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "hangup_call", "arguments": "{}"}}],
+            }
+        }]
+    }).encode("utf-8")
+    llm_adapter = OpenAILLMAdapter(
+        "openai_llm",
+        app_config,
+        provider_config,
+        {"use_realtime": False},
+        session_factory=lambda: _FakeSession(llm_body),
+    )
+    await llm_adapter.start()
+    llm_res = await llm_adapter.generate("call-null", "bye", {}, {})
+    assert llm_res.text == ""
+    assert len(llm_res.tool_calls) == 1
+
+    # 2) OpenAISTTAdapter sends X-Call-ID and logs empty silence transcripts at debug level.
+    from unittest.mock import Mock
+    fake_log = Mock()
+    monkeypatch.setattr(oai_mod, "logger", fake_log)
+    empty_session = _FakeSession(json.dumps({"text": ""}).encode("utf-8"))
+    stt = OpenAISTTAdapter(
+        "openai_stt",
+        app_config,
+        provider_config,
+        {},
+        session_factory=lambda: empty_session,
+    )
+    await stt.start()
+    out = await stt.transcribe("call-stt-42", b"\x00\x10" * 160, 16000, {})
+    assert out == ""
+    assert empty_session.requests[0]["headers"]["X-Call-ID"] == "call-stt-42"
+    assert not any(c.args and c.args[0] == "OpenAI STT transcript received" for c in fake_log.info.call_args_list)
+    assert any(c.args and c.args[0] == "OpenAI STT transcript received" for c in fake_log.debug.call_args_list)

@@ -295,6 +295,8 @@ class OpenAISTTAdapter(STTComponent):
             "Authorization": f"Bearer {api_key}",
             "User-Agent": "Asterisk-AI-Voice-Agent/1.0",
         }
+        if call_id:
+            headers["X-Call-ID"] = str(call_id)
 
         url = merged["stt_base_url"]
         timeout_sec = float(merged.get("request_timeout_sec", self._default_timeout))
@@ -343,7 +345,8 @@ class OpenAISTTAdapter(STTComponent):
             raise RuntimeError(f"OpenAI STT request failed (status {status}): {(body_text or '')[:256]}")
 
         transcript = self._parse_transcript(body, response_format=merged.get("response_format") or "json")
-        logger.info(
+        log_fn = logger.info if transcript else logger.debug
+        log_fn(
             "OpenAI STT transcript received",
             call_id=call_id,
             request_id=request_id,
@@ -555,7 +558,7 @@ class OpenAILLMAdapter(LLMComponent):
                         return ""
 
                     message = choices[0].get("message") or {}
-                    content = message.get("content", "")
+                    content = message.get("content", "") or ""
                     tool_calls = message.get("tool_calls") or []
                     
                     # Log response
