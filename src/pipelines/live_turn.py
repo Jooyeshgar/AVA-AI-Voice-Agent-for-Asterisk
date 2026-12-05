@@ -1,9 +1,11 @@
 """Playback accounting and short spoken commands for a live pipeline call."""
 
 import audioop
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 import math
 import re
+import time
 
 from .jev_routes import normalize
 
@@ -270,6 +272,7 @@ class AcousticBargeClassifier:
         self,
         *,
         soft_min_ms: int = 320,
+        duck_min_ms: int = 140,
         assertive_rms: int = 950,
         assertive_peak_rms: int = 1500,
         backchannel_max_ms: int = 480,
@@ -277,12 +280,16 @@ class AcousticBargeClassifier:
         hangover_ms: int = 120,
     ) -> None:
         self.soft_min_ms = soft_min_ms
+        self.duck_min_ms = int(duck_min_ms)
         self.assertive_rms = assertive_rms
         self.assertive_peak_rms = assertive_peak_rms
         self.backchannel_max_ms = backchannel_max_ms
         self.sustained_barge_ms = sustained_barge_ms
         self.hangover_ms = hangover_ms
         self.reset()
+
+    def should_duck(self) -> bool:
+        return self.voiced_ms >= self.duck_min_ms
 
     def reset(self) -> None:
         self.voiced_ms = 0
@@ -335,3 +342,316 @@ def should_split_first_clause(buf: str) -> int | None:
             continue
         return match.end()
     return None
+
+
+
+@dataclass
+class ActiveTurnContext:
+    """Preserves what the assistant was saying/doing across T3 overlap transitions."""
+
+    query: str = ""
+    tool_name: str = ""
+    assistant_speaking_preview: str = ""
+    spoken_so_far: str = ""
+    unspoken_tail: str = ""
+
+
+class DuplexStateMachine:
+    """Explicit 6-state full-duplex interaction tracker (arXiv:2606.19453v1 + THINK_TOOL)."""
+
+    STATES = ("IDLE", "LISTEN", "WAIT", "THINK_TOOL", "SPEAK", "DUAL")
+
+    def __init__(self) -> None:
+        self.state: str = "IDLE"
+        self.entered_at: float = time.monotonic()
+        self.dual_started_at: float | None = None
+        self.history: deque[tuple[str, str, str, str]] = deque(maxlen=64)
+        self.barge_ins: int = 0
+        self.backchannel_continues: int = 0
+        self.echo_rejects: int = 0
+        self.third_party_rejects: int = 0
+        self.hesitation_waits: int = 0
+        self.tool_repairs: int = 0
+        self.jev_overlap_ignores: int = 0
+        self.jev_overlap_continues: int = 0
+        self.stop_latencies_ms: list[float] = []
+        self.active_turn: ActiveTurnContext = ActiveTurnContext()
+
+    def transition(
+        self,
+        to_state: str,
+        *,
+        trigger: str = "",
+        action: str = "",
+        reason: str = "",
+    ) -> bool:
+        if to_state not in self.STATES:
+            raise ValueError(f"Unsupported duplex state: {to_state!r}")
+        if to_state == self.state:
+            return False
+        now = time.monotonic()
+        prev = self.state
+        self.state = to_state
+        self.entered_at = now
+        if to_state == "DUAL":
+            self.dual_started_at = now
+        elif prev == "DUAL":
+            self.dual_started_at = None
+        self.history.append((prev, to_state, trigger or reason, action))
+        return True
+
+    def record_stop_latency(self, ms: float) -> None:
+        self.stop_latencies_ms.append(max(0.0, float(ms)))
+
+    def summary(self) -> dict:
+        ordered = sorted(self.stop_latencies_ms)
+        p50 = ordered[len(ordered) // 2] if ordered else 0.0
+        max_lat = ordered[-1] if ordered else 0.0
+        return {
+            "final_state": self.state,
+            "transitions": len(self.history),
+            "barge_ins": self.barge_ins,
+            "backchannel_continues": self.backchannel_continues,
+            "echo_rejects": self.echo_rejects,
+            "third_party_rejects": self.third_party_rejects,
+            "hesitation_waits": self.hesitation_waits,
+            "tool_repairs": self.tool_repairs,
+            "jev_overlap_ignores": self.jev_overlap_ignores,
+            "jev_overlap_continues": self.jev_overlap_continues,
+            "stop_latency_p50_ms": round(p50, 1),
+            "stop_latency_max_ms": round(max_lat, 1),
+        }
+
+
+class EchoLeakageGuard:
+    """Detects speakerphone self-echo of the assistant's own 8kHz TTS audio."""
+
+    MAX_RING_BYTES = 3840  # 240ms at 8kHz slin16
+
+    def __init__(self) -> None:
+        self._ring = bytearray()
+
+    def reset(self) -> None:
+        self._ring.clear()
+
+    def record_outbound(self, pcm_8k: bytes) -> None:
+        if not pcm_8k:
+            return
+        self._ring.extend(pcm_8k)
+        if len(self._ring) > self.MAX_RING_BYTES:
+            del self._ring[: len(self._ring) - self.MAX_RING_BYTES]
+
+    def is_self_echo(self, in_pcm_8k: bytes, *, corr_threshold: float = 0.78) -> bool:
+        return self.is_self_echo_against(
+            in_pcm_8k, bytes(self._ring), corr_threshold=corr_threshold
+        )
+
+    @staticmethod
+    def is_self_echo_against(
+        in_pcm_8k: bytes,
+        out_pcm_8k: bytes,
+        *,
+        corr_threshold: float = 0.78,
+    ) -> bool:
+        if not in_pcm_8k or not out_pcm_8k or len(out_pcm_8k) < 640 or len(in_pcm_8k) < 160:
+            return False
+        import numpy as np
+
+        in_usable = in_pcm_8k[: len(in_pcm_8k) - (len(in_pcm_8k) & 1)]
+        out_usable = out_pcm_8k[: len(out_pcm_8k) - (len(out_pcm_8k) & 1)]
+        x_full = np.frombuffer(in_usable, dtype=np.int16).astype(np.float32)
+        y_full = np.frombuffer(out_usable, dtype=np.int16).astype(np.float32)
+        if x_full.size < 80 or y_full.size < 320:
+            return False
+        x_full -= float(np.mean(x_full))
+        y_full -= float(np.mean(y_full))
+        in_rms = float(np.sqrt(np.mean(x_full * x_full)))
+        out_rms = float(np.sqrt(np.mean(y_full * y_full)))
+        if out_rms < 350.0 or in_rms < 150.0 or in_rms > out_rms * 1.15:
+            return False
+        x = x_full[::2]
+        y = y_full[::2]
+        n = int(x.size)
+        if y.size <= n + 80:
+            return False
+        norm_x = float(np.linalg.norm(x))
+        if norm_x < 1e-6:
+            return False
+        min_seg_norm = 250.0 * math.sqrt(n)
+        end_offset = y.size - n
+        best = 0.0
+        # Incoming frame matches outbound audio emitted (offset) samples earlier in y,
+        # so scan recent-to-older offsets corresponding to 20ms..200ms echo lag.
+        start_lag = max(0, end_offset - 800)
+        stop_lag = max(0, end_offset - 80)
+        for pos in range(start_lag, stop_lag + 1, 2):
+            seg = y[pos : pos + n]
+            norm_s = float(np.linalg.norm(seg))
+            if norm_s < min_seg_norm:
+                continue
+            corr = abs(float(np.dot(x, seg)) / (norm_x * norm_s))
+            if corr > best:
+                best = corr
+                if best >= corr_threshold:
+                    return True
+        return best >= corr_threshold
+
+
+class CallerVoiceProfile:
+    """Lightweight local pVAD speaker-profile filter on 8kHz slin16 (T3*I7*R5)."""
+
+    MIN_WINDOW_BYTES = 3840  # 240ms at 8kHz slin16
+    MAX_WINDOW_BYTES = 9600  # 600ms
+
+    def __init__(self, *, alpha: float = 0.25, enroll_target_ms: int = 1000) -> None:
+        self.alpha = float(alpha)
+        self.enroll_target_ms = int(enroll_target_ms)
+        self._enroll_buf = bytearray()
+        self._voiceprint = None
+        self.enrolled_ms: int = 0
+        self.enrolled: bool = False
+
+    def reset(self) -> None:
+        self._enroll_buf.clear()
+        self._voiceprint = None
+        self.enrolled_ms = 0
+        self.enrolled = False
+
+    @staticmethod
+    def _extract_embedding(pcm_8k: bytes):
+        if not pcm_8k or len(pcm_8k) < CallerVoiceProfile.MIN_WINDOW_BYTES:
+            return None
+        import numpy as np
+
+        tail = pcm_8k[-CallerVoiceProfile.MAX_WINDOW_BYTES :]
+        tail = tail[: len(tail) - (len(tail) & 1)]
+        samples = np.frombuffer(tail, dtype=np.int16).astype(np.float32)
+        if samples.size < 1920:
+            return None
+        samples -= float(np.mean(samples))
+        global_rms = float(np.sqrt(np.mean(samples * samples)))
+        if global_rms < 150.0:
+            return None
+
+        # First-order pre-emphasis restores telephone upper-formant clarity.
+        emph = np.empty_like(samples)
+        emph[0] = samples[0]
+        emph[1:] = samples[1:] - 0.95 * samples[:-1]
+
+        frame_len = 200  # 25ms @ 8kHz
+        hop = 100        # 12.5ms
+        win = np.hanning(frame_len).astype(np.float32)
+        freqs = np.fft.rfftfreq(256, d=1.0 / 8000.0)
+        band_edges = np.geomspace(300.0, 3500.0, 17)
+        band_masks = [
+            (freqs >= band_edges[b]) & (freqs < band_edges[b + 1]) for b in range(16)
+        ]
+
+        specs = []
+        centroids = []
+        zcrs = []
+        f0s = []
+        ratios = []
+
+        for start in range(0, samples.size - frame_len + 1, hop):
+            raw_f = samples[start : start + frame_len]
+            frm_rms = float(np.sqrt(np.mean(raw_f * raw_f)))
+            if frm_rms < max(120.0, 0.35 * global_rms):
+                continue
+
+            ef = emph[start : start + frame_len] * win
+            spec = np.abs(np.fft.rfft(ef, n=256)) ** 2
+            bands = np.array(
+                [float(np.mean(spec[m])) if np.any(m) else 0.0 for m in band_masks],
+                dtype=np.float32,
+            )
+            log_b = np.log1p(bands * 1e-4)
+            log_b -= float(np.mean(log_b))
+            specs.append(log_b)
+
+            in_band = (freqs >= 300.0) & (freqs <= 3500.0)
+            s_sub = spec[in_band]
+            f_sub = freqs[in_band]
+            s_sum = float(np.sum(s_sub)) + 1e-9
+            centroids.append(float(np.sum(f_sub * s_sub) / s_sum - 300.0) / 3200.0)
+
+            low_e = float(np.sum(spec[(freqs >= 300.0) & (freqs < 1000.0)]))
+            high_e = float(np.sum(spec[(freqs >= 1000.0) & (freqs <= 3500.0)])) + 1e-9
+            ratios.append(math.tanh(math.log1p(low_e / high_e)))
+
+            zc = float(np.mean(np.abs(np.diff(np.signbit(raw_f)))))
+            zcrs.append(min(1.0, zc * 2.0))
+
+            # Pitch F0 autocorrelation over lags 23..106 (~75..347 Hz @ 8kHz).
+            centered_f = raw_f - float(np.mean(raw_f))
+            energy_f = float(np.dot(centered_f, centered_f))
+            if energy_f > 1e-6:
+                ac = np.correlate(centered_f, centered_f, mode="full")[frame_len - 1 :]
+                sub_ac = ac[23:107] / energy_f
+                peak_idx = int(np.argmax(sub_ac))
+                if float(sub_ac[peak_idx]) >= 0.30:
+                    f0_hz = 8000.0 / float(23 + peak_idx)
+                    f0s.append(max(0.0, min(1.0, (f0_hz - 75.0) / 275.0)))
+
+        if len(specs) < 4:
+            return None
+
+        spec_mean = np.mean(np.stack(specs, axis=0), axis=0)
+        f0_feat = (sum(f0s) / len(f0s)) if f0s else 0.45
+        desc = np.array(
+            [
+                float(np.mean(centroids)) * 1.4,
+                float(np.mean(ratios)) * 1.2,
+                float(np.mean(zcrs)) * 1.0,
+                f0_feat * 1.6,
+            ],
+            dtype=np.float32,
+        )
+        vec = np.concatenate([spec_mean, desc]).astype(np.float32)
+        norm = float(np.linalg.norm(vec))
+        if norm < 1e-6:
+            return None
+        return vec / norm
+
+    def enroll(self, pcm_8k: bytes) -> bool:
+        if not pcm_8k:
+            return False
+        self._enroll_buf.extend(pcm_8k)
+        if len(self._enroll_buf) < self.MIN_WINDOW_BYTES:
+            return False
+        chunk = bytes(self._enroll_buf)
+        self._enroll_buf.clear()
+        emb = self._extract_embedding(chunk)
+        if emb is None:
+            return False
+        import numpy as np
+
+        if self._voiceprint is None:
+            self._voiceprint = emb
+        else:
+            blended = (1.0 - self.alpha) * self._voiceprint + self.alpha * emb
+            norm = float(np.linalg.norm(blended))
+            if norm > 1e-6:
+                self._voiceprint = blended / norm
+        self.enrolled_ms += int(len(chunk) // 16)
+        if self.enrolled_ms >= self.enroll_target_ms:
+            self.enrolled = True
+        return True
+
+    def similarity(self, pcm_8k: bytes) -> float | None:
+        if not self.enrolled or self._voiceprint is None:
+            return None
+        emb = self._extract_embedding(pcm_8k)
+        if emb is None:
+            return None
+        import numpy as np
+
+        return float(np.dot(self._voiceprint, emb))
+
+    def is_third_party(self, pcm_8k: bytes, *, min_similarity: float = 0.45) -> bool:
+        if not self.enrolled:
+            return False
+        sim = self.similarity(pcm_8k)
+        if sim is None:
+            return False
+        return sim < float(min_similarity)

@@ -1107,6 +1107,13 @@ class BargeInConfig(BaseModel):
     pipeline_live_barge_sustained_ms: int = Field(default=520)
     pipeline_live_barge_assertive_rms: int = Field(default=950)
     pipeline_live_barge_assertive_peak_rms: int = Field(default=1500)
+    pipeline_live_dual_duck_enabled: bool = Field(default=True)
+    pipeline_live_dual_duck_min_ms: int = Field(default=140)
+    pipeline_live_dual_duck_gain: float = Field(default=0.22)
+    pipeline_live_echo_guard_enabled: bool = Field(default=True)
+    pipeline_live_pvad_enabled: bool = Field(default=True)
+    pipeline_live_pvad_min_similarity: float = Field(default=0.45)
+    pipeline_live_jev_overlap_enabled: bool = Field(default=True)
     # Pipelines: prefer Asterisk-side talk detection (TALK_DETECT) for robust barge-in,
     # because ExternalMedia RTP can be paused/altered during channel playback.
     pipeline_talk_detect_enabled: bool = Field(default=True)
@@ -1175,6 +1182,7 @@ class BargeInConfig(BaseModel):
     @field_validator(
         "pipeline_adaptive_noise_floor_max_threshold",
         "pipeline_live_barge_soft_min_ms",
+        "pipeline_live_dual_duck_min_ms",
         "pipeline_live_barge_sustained_ms",
         "pipeline_live_barge_assertive_rms",
         "pipeline_live_barge_assertive_peak_rms",
@@ -1187,11 +1195,27 @@ class BargeInConfig(BaseModel):
         limits = {
             "pipeline_adaptive_noise_floor_max_threshold": (200, 10000),
             "pipeline_live_barge_soft_min_ms": (80, 2000),
+            "pipeline_live_dual_duck_min_ms": (60, 600),
             "pipeline_live_barge_sustained_ms": (120, 3000),
             "pipeline_live_barge_assertive_rms": (100, 10000),
             "pipeline_live_barge_assertive_peak_rms": (100, 15000),
         }
         lo, hi = limits[info.field_name]
+        if not lo <= parsed <= hi:
+            raise ValueError(f"{info.field_name} must be between {lo} and {hi}")
+        return parsed
+
+    @field_validator("pipeline_live_dual_duck_gain", "pipeline_live_pvad_min_similarity")
+    @classmethod
+    def _validate_live_duplex_floats(cls, value: float, info) -> float:
+        if isinstance(value, bool):
+            raise ValueError(f"{info.field_name} must be a number")
+        parsed = float(value)
+        ranges = {
+            "pipeline_live_dual_duck_gain": (0.05, 1.0),
+            "pipeline_live_pvad_min_similarity": (0.10, 0.90),
+        }
+        lo, hi = ranges[info.field_name]
         if not lo <= parsed <= hi:
             raise ValueError(f"{info.field_name} must be between {lo} and {hi}")
         return parsed

@@ -548,6 +548,7 @@ class OpenAILLMAdapter(LLMComponent):
         self._session: Optional[aiohttp.ClientSession] = None
         self._default_timeout = float(self._pipeline_defaults.get("response_timeout_sec", provider_config.response_timeout_sec))
         self._pending_tool_calls_by_call: dict = {}
+        self._jev_prefetch_tasks: dict = {}
 
     async def start(self) -> None:
         logger.debug(
@@ -556,7 +557,16 @@ class OpenAILLMAdapter(LLMComponent):
             default_model=self._provider_defaults.chat_model,
         )
 
+    def clear_jev_prefetch(self, call_id: str) -> None:
+        entry = self._jev_prefetch_tasks.pop(call_id, None)
+        if entry is not None:
+            task = entry[3]
+            if task is not None and not task.done():
+                task.cancel()
+
     async def stop(self) -> None:
+        for cid in list(self._jev_prefetch_tasks.keys()):
+            self.clear_jev_prefetch(cid)
         if self._session and not self._session.closed:
             await self._session.close()
         self._session = None
@@ -922,6 +932,156 @@ class OpenAILLMAdapter(LLMComponent):
             return reply["text"]
         return ""
 
+    async def classify_jev_overlap(
+        self,
+        assistant_text: str,
+        caller_text: str,
+        api_key: str,
+        *,
+        decisions_url: Optional[str] = None,
+    ) -> tuple[str, float]:
+        """Semantic disambiguation of caller speech that interrupted assistant TTS."""
+        if not caller_text or not caller_text.strip():
+            return "", 0.0
+        default_cfg = self._pipeline_defaults.get("jev_fast_faq")
+        url = (
+            (decisions_url.strip() if isinstance(decisions_url, str) and decisions_url.strip() else None)
+            or (default_cfg.get("decisions_url") if isinstance(default_cfg, dict) else None)
+            or "https://openrouter.ai/api/alpha/decisions"
+        )
+        is_local_proxy = url.startswith(("http://127.0.0.1", "http://localhost"))
+        if not is_local_proxy and (not isinstance(api_key, str) or not api_key.startswith("sk-or-")):
+            return "", 0.0
+        state_text = (
+            f"Assistant speaking: {(assistant_text or '').strip()[:220]}\n"
+            f"Caller overlap: {caller_text.strip()[:220]}"
+        )
+        payload = {
+            "model": "typesafe/jev-1.14",
+            "state": state_text,
+            "questions": {
+                "overlap": {
+                    "type": "choice",
+                    "instructions": "Classify the caller overlapping speech while the Persian phone assistant is speaking.",
+                    "criteria": {
+                        "backchannel": "Short listener acknowledgement such as اوهوم، بله، آها، باشه، درسته showing they are listening.",
+                        "floor_claim": "Caller wants to interrupt, ask a question, give a new request, or correct/repair what the assistant is saying.",
+                        "pause_request": "Caller explicitly asks the assistant to wait or pause briefly (صبر کن، یه لحظه، وایسا).",
+                        "third_party": "Speech directed at another person in the room, background conversation, TV, or off-topic noise not addressed to the phone assistant.",
+                    },
+                }
+            },
+        }
+        try:
+            async with asyncio.timeout(1.2):
+                await self._ensure_session()
+                assert self._session is not None
+                headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+                async with self._session.post(url, json=payload, headers=headers) as resp:
+                    if resp.status != 200:
+                        return "", 0.0
+                    data = await resp.json()
+        except Exception as exc:
+            logger.debug("Pipeline Jev overlap lookup skipped", error=str(exc) or type(exc).__name__)
+            return "", 0.0
+        answer = ((data.get("answers") or {}).get("overlap") or {}) if isinstance(data, dict) else {}
+        choice = str(answer.get("choice") or "")
+        prob = (answer.get("probabilities") or {}).get(choice, 0.0)
+        if type(prob) not in (int, float):
+            prob = 0.0
+        logger.info("Pipeline Jev overlap decision", choice=choice, probability=prob)
+        return choice, float(prob)
+
+    def _resolve_jev_candidate(
+        self,
+        transcript: str,
+        options: Dict[str, Any],
+        allowed: list[dict] | None = None,
+    ) -> tuple[dict | None, dict, tuple[str, str] | None]:
+        config = (options or {}).get("jev_fast_faq", self._pipeline_defaults.get("jev_fast_faq"))
+        replies = config.get("replies") if isinstance(config, dict) and isinstance(config.get("replies"), dict) else {}
+        if not isinstance(config, dict):
+            return None, replies, None
+        candidate = None
+        if config.get("search") is True:
+            candidate = search_candidate(transcript, catalog_aliases=config.get("catalog_aliases") is True)
+        if candidate and candidate[0] == "clarify_product":
+            return config, replies, candidate
+        if allowed is None and (candidate or config.get("ask") is True or config.get("farewell") is True):
+            allowed = self._in_call_tool_schemas(self._compose_options(options), tool_registry)
+        if candidate and not self._tool_supports_arg(allowed or [], candidate[0], "query"):
+            candidate = None
+        if not candidate and config.get("ask") is True:
+            ask_q = ask_candidate(transcript)
+            if ask_q and self._tool_supports_arg(allowed or [], ASK, "question"):
+                candidate = (ASK, ask_q)
+        if not candidate and config.get("farewell") is True:
+            if self._is_jev_farewell_candidate(transcript) and self._tool_supports_arg(allowed or [], "hangup_call"):
+                candidate = ("farewell", "")
+        return config, replies, candidate
+
+    def prefetch_jev_decision(
+        self,
+        call_id: str,
+        partial: str,
+        options: Dict[str, Any],
+        allowed: list[dict] | None = None,
+    ) -> bool:
+        """Speculatively warm JEV decision during STT pause before Gemini final arrives."""
+        if not partial or not partial.strip():
+            return False
+        config, replies, candidate = self._resolve_jev_candidate(partial, options, allowed)
+        if not isinstance(config, dict) or (candidate and candidate[0] == "clarify_product"):
+            return False
+        if not (candidate or (replies and self._is_jev_faq_candidate(partial))):
+            return False
+        from .jev_routes import normalize as _jev_norm
+
+        norm_p = _jev_norm(partial)
+        prev = self._jev_prefetch_tasks.get(call_id)
+        if prev is not None:
+            prev_norm, prev_cand, prev_ts, prev_task = prev
+            if prev_norm == norm_p and prev_cand == candidate and (time.monotonic() - prev_ts) <= 6.0:
+                return False
+            if prev_task is not None and not prev_task.done():
+                prev_task.cancel()
+        api_key = self._compose_options(options).get("api_key", "")
+        cfg_url = config.get("decisions_url")
+        resolved_url = cfg_url.strip() if isinstance(cfg_url, str) and cfg_url.strip() else None
+        url_token = _JEV_DECISIONS_URL_VAR.set(resolved_url)
+        try:
+            task = asyncio.create_task(self._choose_jev_faq(partial, api_key, replies, candidate))
+        finally:
+            _JEV_DECISIONS_URL_VAR.reset(url_token)
+        self._jev_prefetch_tasks[call_id] = (norm_p, candidate, time.monotonic(), task)
+        logger.debug("Pipeline Jev speculative prefetch launched", call_id=call_id, candidate=candidate[0] if candidate else "faq")
+        return True
+
+    def _pop_matching_jev_prefetch(
+        self,
+        call_id: str,
+        transcript: str,
+        candidate: tuple[str, str] | None,
+    ) -> asyncio.Task | None:
+        entry = self._jev_prefetch_tasks.pop(call_id, None)
+        if entry is None:
+            return None
+        prev_norm, prev_cand, prev_ts, task = entry
+        if task is None or (time.monotonic() - prev_ts) > 6.0 or prev_cand != candidate:
+            if task is not None and not task.done():
+                task.cancel()
+            return None
+        from .jev_routes import normalize as _jev_norm
+
+        cur_norm = _jev_norm(transcript)
+        if cur_norm != prev_norm:
+            s1, s2 = set(prev_norm.split()), set(cur_norm.split())
+            if not s1 or not s2 or (len(s1 & s2) / max(len(s1 | s2), 1)) < 0.85:
+                if not task.done():
+                    task.cancel()
+                return None
+        return task
+
     async def generate_stream(
         self,
         call_id: str,
@@ -964,11 +1124,16 @@ class OpenAILLMAdapter(LLMComponent):
                 cfg_url.strip() if isinstance(cfg_url, str) and cfg_url.strip() else None
             )
             stream_first = asyncio.create_task(anext(normal_stream, None))
-            url_token = _JEV_DECISIONS_URL_VAR.set(resolved_url)
-            try:
-                decision = asyncio.create_task(self._choose_jev_faq(transcript, api_key, replies, candidate))
-            finally:
-                _JEV_DECISIONS_URL_VAR.reset(url_token)
+            prefetched = self._pop_matching_jev_prefetch(call_id, transcript, candidate)
+            if prefetched is not None:
+                decision = prefetched
+                logger.info("Pipeline Jev speculative prefetch reused", call_id=call_id)
+            else:
+                url_token = _JEV_DECISIONS_URL_VAR.set(resolved_url)
+                try:
+                    decision = asyncio.create_task(self._choose_jev_faq(transcript, api_key, replies, candidate))
+                finally:
+                    _JEV_DECISIONS_URL_VAR.reset(url_token)
             try:
                 await asyncio.wait({stream_first, decision}, return_when=asyncio.FIRST_COMPLETED)
                 if not stream_first.done():

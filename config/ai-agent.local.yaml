@@ -319,6 +319,67 @@ pipelines:
         source_format:
           encoding: linear16
           sample_rate: 24000
+  pipeline_14:
+    stt: openai_stt
+    llm: openai_llm
+    tts: openai_tts
+    options:
+      stt:
+        api_key: not-needed
+        stt_base_url: http://127.0.0.1:8880/gemini-stt/v1/audio/transcriptions?input_profile=quiet_telephone&end_sil_sec=1.10&turn_detection=smart
+        telephone_live_turns: true
+        streaming: false
+        chunk_ms: 80
+        model: whisper-1
+        language: fa
+      llm:
+        chat_model: openai/gpt-4o-mini
+        model: openai/gpt-4o-mini
+        max_tokens: 160
+        jev_fast_faq:
+          decisions_url: http://127.0.0.1:8880/openrouter/alpha/decisions
+          search: true
+          farewell: true
+          direct_sellers: true
+          catalog_aliases: true
+          search_ack:
+            delay_ms: 40
+            pending_wavs:
+              - /app/config/jev-search-cues/one-moment.wav
+              - /app/config/jev-search-cues/take-a-look.wav
+            wavs:
+              - /app/config/jev-search-cues/take-a-look.wav
+              - /app/config/jev-search-cues/checking.wav
+              - /app/config/jev-search-cues/ill-look.wav
+              - /app/config/jev-search-cues/lets-see.wav
+              - /app/config/jev-search-cues/one-moment.wav
+              - /app/config/jev-search-cues/quick-look.wav
+          quick_wavs:
+            "توی نتایج جست‌وجو فروشنده‌ای پیدا نکردم. اگه اسم دیگه‌ای برای محصول هست، بفرمایید.": /app/data/ambient/jooyeshgar-faq/sellers-not-found.wav
+          replies:
+            company_name:
+              text: اسم مجموعه‌مون جویشگره.
+              wav: /app/data/ambient/jooyeshgar-faq/company-name.wav
+            about_jooyeshgar:
+              text: جویشگر یه بازار آنلاینه که خریدارها رو به فروشنده‌ها وصل می‌کنه.
+              wav: /app/data/ambient/jooyeshgar-faq/about-jooyeshgar.wav
+            contact_info:
+              text: برای تماس با کارشناسان جویشگر با شماره صفر سی و یک، سی و دو، دوازده، ده، نود و یک تماس بگیرید یا به سایت جویشگر دات کام سر بزنید.
+              wav: /app/data/ambient/jooyeshgar-faq/contact-info.wav
+            clarify_product:
+              text: اسم کامل یا نوع محصول رو می‌فرمایید؟
+              wav: /app/data/ambient/jooyeshgar-faq/clarify-product.wav
+            greeting:
+              text: سلام، خوش اومدید. چطور می‌تونم کمکتون کنم؟
+              wav: /app/data/ambient/jooyeshgar-faq/greeting-short.wav
+      tts:
+        tts_base_url: http://127.0.0.1:8880/openrouter/v1/audio/speech
+        tts_model: google/gemini-3.8-flash-lite-tts
+        voice: Kore
+        response_format: pcm
+        source_format:
+          encoding: linear16
+          sample_rate: 24000
 no_input:
   enabled: true
   inbound_enabled: true

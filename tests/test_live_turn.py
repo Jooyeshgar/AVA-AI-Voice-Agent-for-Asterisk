@@ -492,3 +492,213 @@ def test_recovery_waits_for_a_polled_stt_final_up_to_the_existing_deadline():
                             stt_pending=True, has_pending_reply=True)
     assert recovery_due(18, last_voice=10, last_barge=10, stt_started=None,
                         stt_pending=True, has_pending_reply=True)
+
+def test_duplex_state_machine_transitions_and_summary():
+    from src.pipelines.live_turn import DuplexStateMachine
+
+    fsm = DuplexStateMachine()
+    assert fsm.state == "IDLE"
+    assert fsm.transition("LISTEN", trigger="T1,I1", reason="onset") is True
+    assert fsm.transition("LISTEN", trigger="T1,I1") is False
+    fsm.transition("WAIT", trigger="T5,I6", action="R3")
+    fsm.hesitation_waits += 1
+    fsm.transition("THINK_TOOL", trigger="T1,I1", action="R6")
+    fsm.active_turn.tool_name = "mcp_jooyeshgar_search_suppliers"
+    fsm.active_turn.query = "کلسیم کلراید"
+    fsm.transition("SPEAK", trigger="T1,I1", action="R6")
+    fsm.transition("DUAL", trigger="T3", action="R_duck")
+    assert fsm.dual_started_at is not None
+    fsm.backchannel_continues += 1
+    fsm.transition("SPEAK", trigger="T3,I2", action="R1")
+    assert fsm.dual_started_at is None
+    fsm.record_stop_latency(140.0)
+    fsm.record_stop_latency(180.0)
+    fsm.barge_ins += 1
+    fsm.transition("LISTEN", trigger="T3,I4", action="R2")
+    summary = fsm.summary()
+    assert summary["final_state"] == "LISTEN"
+    assert summary["transitions"] == 7
+    assert summary["barge_ins"] == 1
+    assert summary["backchannel_continues"] == 1
+    assert summary["hesitation_waits"] == 1
+    assert summary["stop_latency_max_ms"] == 180.0
+
+
+def test_acoustic_barge_classifier_dual_duck_and_restore():
+    from src.pipelines.live_turn import AcousticBargeClassifier
+
+    cls = AcousticBargeClassifier(duck_min_ms=140, soft_min_ms=320)
+    for _ in range(6):  # 120ms < 140ms
+        assert cls.feed(True, 650, 20) == "none"
+        assert cls.should_duck() is False
+    # At 140ms, soft-ducking engages without triggering hard barge-in yet.
+    assert cls.feed(True, 650, 20) == "none"
+    assert cls.should_duck() is True
+    # Quiet listener backchannel stops and restores cleanly.
+    for _ in range(3):
+        cls.feed(True, 650, 20)
+    decision = "none"
+    for _ in range(7):
+        decision = cls.feed(False, 50, 20)
+        if decision == "backchannel_ignored":
+            break
+    assert decision == "backchannel_ignored"
+    assert cls.should_duck() is False
+
+    # Sustained assertive interruption crosses barge_in threshold.
+    cls.reset()
+    results = [cls.feed(True, 1300, 20) for _ in range(16)]
+    assert results[-1] == "barge_in"
+
+
+def test_echo_leakage_guard_rejects_delayed_tts_and_allows_human_speech():
+    import numpy as np
+    from src.pipelines.live_turn import EchoLeakageGuard
+
+    rng = np.random.default_rng(42)
+    t = np.arange(1600) / 8000.0
+    tts_sig = (3500.0 * np.sin(2 * np.pi * 210.0 * t) + 1200.0 * rng.normal(0, 1, t.size)).astype(np.int16)
+    guard = EchoLeakageGuard()
+    guard.record_outbound(tts_sig.tobytes())
+
+    # Delayed attenuated echo taken from 80ms ago inside the TTS buffer.
+    echo_slice = (tts_sig[-800:-640].astype(np.float32) * 0.45).astype(np.int16).tobytes()
+    assert guard.is_self_echo(echo_slice) is True
+
+    # Independent human voice frame (different pitch/phase) should not be rejected.
+    t_in = np.arange(160) / 8000.0
+    human = (3200.0 * np.sin(2 * np.pi * 430.0 * t_in + 0.7)).astype(np.int16).tobytes()
+    assert guard.is_self_echo(human) is False
+
+
+def test_caller_voice_profile_pvad_same_vs_third_party():
+    import numpy as np
+    from src.pipelines.live_turn import CallerVoiceProfile
+
+    t_long = np.arange(8000) / 8000.0  # 1.0s @ 8kHz
+    def _synth_voice(f0: float, formants: list[float], t_arr: np.ndarray) -> bytes:
+        sig = np.zeros_like(t_arr)
+        for k, f in enumerate(formants):
+            sig += (1.0 / (k + 1)) * np.sin(2 * np.pi * f * t_arr)
+        envelope = 0.65 + 0.35 * np.sin(2 * np.pi * f0 * t_arr)
+        pcm = np.clip(sig * envelope * 4500.0, -32768, 32767).astype(np.int16)
+        return pcm.tobytes()
+
+    vp = CallerVoiceProfile(enroll_target_ms=800)
+    caller_1s = _synth_voice(125.0, [450.0, 900.0, 1450.0], t_long)
+    for off in range(0, len(caller_1s), 1600):
+        vp.enroll(caller_1s[off : off + 1600])
+    assert vp.enrolled is True
+
+    t_seg = np.arange(2400) / 8000.0  # 300ms
+    same_spk = _synth_voice(128.0, [460.0, 910.0, 1460.0], t_seg)
+    third_spk = _synth_voice(275.0, [2100.0, 2750.0, 3200.0], t_seg)
+    assert vp.is_third_party(same_spk, min_similarity=0.45) is False
+    assert vp.is_third_party(third_spk, min_similarity=0.45) is True
+
+
+async def test_streaming_playback_soft_ducking_attenuates_pcm_without_changing_bytes():
+    import asyncio
+    import numpy as np
+    from src.core.models import CallSession
+    from src.core.session_store import SessionStore
+    from src.core.streaming_playback_manager import StreamingPlaybackManager
+
+    captured = []
+
+    class FakeAudioSocket:
+        async def send_audio(self, conn_id, payload, **kw):
+            captured.append(payload)
+            return True
+
+    store = SessionStore()
+    s = CallSession(call_id="duck-1", caller_channel_id="duck-1")
+    s.audiosocket_conn_id = "c1"
+    await store.upsert_call(s)
+    spm = StreamingPlaybackManager(
+        session_store=store,
+        ari_client=None,
+        audiosocket_server=FakeAudioSocket(),
+        audio_transport="audiosocket",
+        streaming_config={"sample_rate": 8000, "chunk_size_ms": 20},
+    )
+    pcm = (np.ones(160, dtype=np.int16) * 10000).tobytes()
+    spm.active_streams["duck-1"] = {
+        "stream_id": "s1",
+        "target_format": "slin",
+        "target_sample_rate": 8000,
+        "playback_type": "pipeline-tts",
+        "duck_target_gain": 1.0,
+        "duck_current_gain": 1.0,
+        "echo_ref_pcm": bytearray(),
+    }
+    assert await spm._send_audio_chunk("duck-1", "s1", pcm, target_fmt="slin", target_rate=8000) is True
+    assert len(spm.get_recent_outbound_pcm("duck-1")) == 320
+    spm.set_ducking("duck-1", 0.20)
+    assert await spm._send_audio_chunk("duck-1", "s1", pcm, target_fmt="slin", target_rate=8000) is True
+    assert len(captured) == 2
+    assert len(captured[1]) == len(pcm)
+    attenuated_tail = int(np.frombuffer(captured[1], dtype=np.int16)[-1])
+    assert 1500 <= attenuated_tail <= 2500
+
+
+async def test_openai_llm_adapter_jev_overlap_and_speculative_prefetch():
+    import asyncio
+    from types import SimpleNamespace
+    from src.config import OpenAIProviderConfig
+    from src.pipelines.openai import OpenAILLMAdapter
+
+    calls = []
+
+    class FakeResp:
+        def __init__(self, payload):
+            self.status = 200
+            self._payload = payload
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def json(self):
+            return self._payload
+
+    class FakeSession:
+        closed = False
+
+        def post(self, url, json=None, headers=None, **kw):
+            calls.append((url, json))
+            qs = json.get("questions") or {}
+            if "overlap" in qs:
+                return FakeResp({"answers": {"overlap": {"choice": "third_party", "probabilities": {"third_party": 0.91}}}})
+            return FakeResp({"answers": {"route": {"choice": "company_name", "probabilities": {"company_name": 0.96}}}})
+
+    app_cfg = SimpleNamespace(llm=SimpleNamespace(prompt='test', model='gpt-4o-mini'), tools={})
+    prov_cfg = OpenAIProviderConfig(api_key="sk-or-test")
+    adapter = OpenAILLMAdapter("openai_llm", app_cfg, prov_cfg)
+    adapter._session = FakeSession()
+
+    choice, prob = await adapter.classify_jev_overlap(
+        "جویشگر یه بازار آنلاینه",
+        "مهدی اون فاکتور رو بده",
+        "sk-or-test",
+        decisions_url="http://127.0.0.1:8880/openrouter/alpha/decisions",
+    )
+    assert choice == "third_party" and prob >= 0.90
+
+    calls.clear()
+    opts = {
+        "api_key": "sk-or-test",
+        "jev_fast_faq": {
+            "decisions_url": "http://127.0.0.1:8880/openrouter/alpha/decisions",
+            "search": True,
+            "replies": {"company_name": {"text": "اسم مجموعه‌مون جویشگره."}},
+        },
+    }
+    assert adapter.prefetch_jev_decision("c-pref", "اسم مجموعه چیه", opts) is True
+    await asyncio.sleep(0.02)
+    task = adapter._pop_matching_jev_prefetch("c-pref", "اسم مجموعه چیه", None)
+    assert task is not None
+    assert (await task) == "اسم مجموعه‌مون جویشگره."
+    assert len(calls) == 1

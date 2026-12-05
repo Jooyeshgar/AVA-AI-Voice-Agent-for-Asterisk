@@ -119,6 +119,9 @@ from .pipelines.google import GoogleGenerationIncompleteError
 from .pipelines.live_turn import (
     AcousticBargeClassifier,
     AdaptiveNoiseFloor,
+    CallerVoiceProfile,
+    DuplexStateMachine,
+    EchoLeakageGuard,
     SpokenChunk,
     SpokenPart,
     ac_rms,
@@ -12741,11 +12744,30 @@ class Engine:
                         speech_candidate = self._is_pipeline_barge_speech(
                             session, pcm_bytes, pcm_rate, energy, threshold
                         )
+                    if speech_candidate:
+                        speech_candidate = self._is_pipeline_barge_speech(
+                            session, pcm_bytes, pcm_rate, effective_energy, threshold
+                        )
+                    duplex_fsm = session.vad_state.get("duplex_fsm") if live_turns else None
+                    if (
+                        speech_candidate
+                        and live_turns
+                        and pcm_rate == 8000
+                        and getattr(cfg, "pipeline_live_echo_guard_enabled", True)
+                    ):
+                        echo_guard = session.vad_state.get("pipeline_echo_guard")
+                        _get_echo_ref = getattr(self.streaming_playback_manager, 'get_recent_outbound_pcm', None)
+                        echo_ref = _get_echo_ref(caller_channel_id) if callable(_get_echo_ref) else b''
+                        if echo_guard is not None and echo_ref and echo_guard.is_self_echo_against(pcm_bytes, echo_ref):
+                            speech_candidate = False
+                            if duplex_fsm is not None:
+                                duplex_fsm.echo_rejects += 1
                     use_acoustic_cls = live_turns
                     cls_decision = "none"
                     classifier = None
                     if use_acoustic_cls:
                         classifier = self._live_barge_classifier(session, cfg)
+                        classifier.duck_min_ms = int(getattr(cfg, "pipeline_live_dual_duck_min_ms", 140) or 140)
                         if noise_tracker is not None:
                             base_assertive = int(getattr(cfg, "pipeline_live_barge_assertive_rms", 950) or 950)
                             base_peak = int(getattr(cfg, "pipeline_live_barge_assertive_peak_rms", 1500) or 1500)
@@ -12758,7 +12780,22 @@ class Engine:
                                 session.barge_start_ts = 0.0
                         cls_decision = classifier.feed(speech_candidate, effective_energy, frame_ms)
                         session.barge_in_candidate_ms = classifier.voiced_ms
+                        if cls_decision == "none" and getattr(cfg, "pipeline_live_dual_duck_enabled", True):
+                            if classifier.should_duck():
+                                if duplex_fsm is not None and duplex_fsm.state != "DUAL":
+                                    duplex_fsm.transition("DUAL", trigger="T3", action="R_duck", reason="overlap_onset")
+                                if hasattr(self.streaming_playback_manager, 'set_ducking'): self.streaming_playback_manager.set_ducking(
+                                    caller_channel_id,
+                                    float(getattr(cfg, "pipeline_live_dual_duck_gain", 0.22) or 0.22),
+                                )
+                            elif classifier.voiced_ms == 0 and duplex_fsm is not None and duplex_fsm.state == "DUAL":
+                                if hasattr(self.streaming_playback_manager, 'set_ducking'): self.streaming_playback_manager.set_ducking(caller_channel_id, 1.0)
+                                duplex_fsm.transition("SPEAK", trigger="T3,I2", action="R1", reason="overlap_cleared")
                         if cls_decision == "backchannel_ignored":
+                            if hasattr(self.streaming_playback_manager, 'set_ducking'): self.streaming_playback_manager.set_ducking(caller_channel_id, 1.0)
+                            if duplex_fsm is not None:
+                                duplex_fsm.backchannel_continues += 1
+                                duplex_fsm.transition("SPEAK", trigger="T3,I2", action="R1", reason="acoustic_backchannel")
                             session.barge_in_candidate_ms = 0
                             session.vad_state.pop("pipeline_barge_preroll", None)
                             logger.info(
@@ -12813,7 +12850,34 @@ class Engine:
                         if confirm_speech and getattr(session, "conversation_state", None) != "greeting":
                             min_ms = max(min_ms, 340)
                         barge_triggered = not in_cooldown and int(getattr(session, "barge_in_candidate_ms", 0)) >= min_ms
+                    if (
+                        barge_triggered
+                        and live_turns
+                        and pcm_rate == 8000
+                        and getattr(cfg, "pipeline_live_pvad_enabled", True)
+                    ):
+                        voice_profile = session.vad_state.get("pipeline_voice_profile")
+                        preroll_buf = session.vad_state.get("pipeline_barge_preroll", b"")
+                        if voice_profile is not None and voice_profile.enrolled and len(preroll_buf) >= 3840:
+                            pvad_min = float(getattr(cfg, "pipeline_live_pvad_min_similarity", 0.45) or 0.45)
+                            if voice_profile.is_third_party(preroll_buf[-4800:], min_similarity=pvad_min):
+                                if hasattr(self.streaming_playback_manager, 'set_ducking'): self.streaming_playback_manager.set_ducking(caller_channel_id, 1.0)
+                                if classifier is not None:
+                                    classifier.reset()
+                                session.barge_in_candidate_ms = 0
+                                session.vad_state.pop("pipeline_barge_preroll", None)
+                                if duplex_fsm is not None:
+                                    duplex_fsm.third_party_rejects += 1
+                                    duplex_fsm.transition("SPEAK", trigger="T3,I7", action="R5", reason="pvad_third_party")
+                                logger.info(
+                                    "pVAD third-party voice ignored during TTS",
+                                    call_id=caller_channel_id,
+                                    source="audiosocket",
+                                )
+                                return
+
                     if barge_triggered:
+                        if hasattr(self.streaming_playback_manager, 'set_ducking'): self.streaming_playback_manager.set_ducking(caller_channel_id, 1.0)
                         try:
                             try:
                                 if float(getattr(session, "barge_start_ts", 0.0) or 0.0) > 0.0:
@@ -12827,6 +12891,13 @@ class Engine:
                                 if classifier is not None
                                 else int(getattr(session, "barge_in_candidate_ms", 0) or 0)
                             )
+                            if duplex_fsm is not None:
+                                if float(getattr(session, "barge_start_ts", 0.0) or 0.0) > 0.0:
+                                    duplex_fsm.record_stop_latency(max(0.0, (now - float(session.barge_start_ts)) * 1000.0))
+                                elif triggered_voiced_ms > 0:
+                                    duplex_fsm.record_stop_latency(float(triggered_voiced_ms))
+                                duplex_fsm.barge_ins += 1
+                                duplex_fsm.transition("LISTEN", trigger="T3,I4", action="R2", reason="barge_in")
                             barge_ev = session.vad_state.get("pipeline_barge_event")
                             sentence = session.vad_state.get("pipeline_active_sentence")
                             soft_finish = (
@@ -12910,8 +12981,16 @@ class Engine:
                         if pcm16:
                             if live_turns:
                                 _, _, listen_ac = ac_rms(pcm_bytes)
+                                if hasattr(self.streaming_playback_manager, 'set_ducking'): self.streaming_playback_manager.set_ducking(caller_channel_id, 1.0)
                                 if listen_ac >= 300:
                                     session.vad_state["pipeline_last_voice"] = time.monotonic()
+                                    dfsm = session.vad_state.get("duplex_fsm")
+                                    if dfsm is not None and dfsm.state in ("IDLE", "WAIT", "SPEAK", "DUAL"):
+                                        dfsm.transition("LISTEN", trigger="T1,I1", reason="caller_voice")
+                                    if pcm_rate == 8000 and listen_ac >= 350 and getattr(getattr(self.config, "barge_in", None), "pipeline_live_pvad_enabled", True):
+                                        vp = session.vad_state.get("pipeline_voice_profile")
+                                        if vp is not None:
+                                            vp.enroll(pcm_bytes)
                                 elif not stt_cue:
                                     barge_cfg = getattr(self.config, "barge_in", None)
                                     listen_tracker = self._live_noise_tracker(session, barge_cfg)
@@ -18505,8 +18584,17 @@ class Engine:
                 and self.config.audio_transport == "audiosocket"
                 and self._pipeline_tts_uses_streaming(pipeline)
             )
+            duplex_fsm: Optional[DuplexStateMachine] = None
+            echo_guard: Optional[EchoLeakageGuard] = None
+            voice_profile: Optional[CallerVoiceProfile] = None
             if live_turns:
                 session.vad_state["pipeline_live_turns"] = True
+                duplex_fsm = DuplexStateMachine()
+                echo_guard = EchoLeakageGuard()
+                voice_profile = CallerVoiceProfile()
+                session.vad_state["duplex_fsm"] = duplex_fsm
+                session.vad_state["pipeline_echo_guard"] = echo_guard
+                session.vad_state["pipeline_voice_profile"] = voice_profile
             if isinstance(wait_audio, dict) and wait_audio.get("confirm_barge_speech") is True:
                 session.vad_state["pipeline_barge_confirm_speech"] = True
 
@@ -18843,6 +18931,17 @@ class Engine:
                     partial = pop_partial(call_id) if live_turns and callable(pop_partial) else ""
                     if live_turns and (transcript or partial):
                         prefetch_search(transcript or partial)
+                    if (
+                        live_turns
+                        and partial
+                        and not transcript
+                        and isinstance(jev_options, dict)
+                        and hasattr(pipeline.llm_adapter, "prefetch_jev_decision")
+                    ):
+                        try:
+                            pipeline.llm_adapter.prefetch_jev_decision(call_id, partial, llm_options)
+                        except Exception:
+                            pass
                     if listen_cue and callable(has_pending_final):
                         if not transcript and has_pending_final(call_id):
                             now = time.monotonic()
@@ -19039,6 +19138,8 @@ class Engine:
                         call_id, session, stage="turn-start"
                     ):
                         return
+                    if duplex_fsm is not None and not recovery:
+                        duplex_fsm.transition("THINK_TOOL", trigger="T1,I1", action="R6", reason="turn_start")
                     # Pipeline-authored announcements (for example a deferred
                     # transfer timeout apology) are persisted outside this
                     # dialog worker. Rehydrate at every turn boundary so this
@@ -19307,6 +19408,9 @@ class Engine:
                         if command:
                             logger.info("Pipeline live command recognized", call_id=call_id, command=command)
                         if command == "pause":
+                            if duplex_fsm is not None:
+                                duplex_fsm.hesitation_waits += 1
+                                duplex_fsm.transition("WAIT", trigger="T3,I4", action="R3", reason="pause_command")
                             await self._no_input_note_processing(call_id, False)
                             return
                         if command in ("ack", "resume") and not reply_override:
@@ -19319,6 +19423,61 @@ class Engine:
                                 return
                         if command == "repeat" and not reply_override:
                             reply_override = repeat_reply(transcript_text, last_heard_reply, pending_reply)
+                        if (
+                            command is None
+                            and recent_pending
+                            and not reply_override
+                            and isinstance(jev_faq, dict)
+                            and getattr(getattr(self.config, "barge_in", None), "pipeline_live_jev_overlap_enabled", True)
+                            and hasattr(pipeline.llm_adapter, "classify_jev_overlap")
+                            and len(transcript_text.split()) <= 12
+                        ):
+                            _cand = search_candidate(transcript_text, catalog_aliases=jev_faq.get("catalog_aliases") is True) if jev_faq.get("search") is True else None
+                            _is_faq = bool(
+                                callable(getattr(pipeline.llm_adapter, "_is_jev_faq_candidate", None))
+                                and pipeline.llm_adapter._is_jev_faq_candidate(transcript_text)
+                            )
+                            _is_fw = bool(
+                                callable(getattr(pipeline.llm_adapter, "_is_jev_farewell_candidate", None))
+                                and pipeline.llm_adapter._is_jev_farewell_candidate(transcript_text)
+                            )
+                            if _cand is None and not _is_faq and not _is_fw:
+                                _ov_key = ""
+                                _compose = getattr(pipeline.llm_adapter, "_compose_options", None)
+                                if callable(_compose):
+                                    _ov_key = str((_compose(llm_options) or {}).get("api_key") or "")
+                                _ctx_spk = last_heard_reply or (duplex_fsm.active_turn.assistant_speaking_preview if duplex_fsm is not None else "")
+                                _ov_choice, _ov_prob = await pipeline.llm_adapter.classify_jev_overlap(
+                                    _ctx_spk,
+                                    transcript_text,
+                                    _ov_key,
+                                    decisions_url=jev_faq.get("decisions_url"),
+                                )
+                                if _ov_choice == "third_party" and _ov_prob >= 0.78:
+                                    _clean_ov = pending_reply
+                                    if _clean_ov.startswith(_RESUME_BRIDGE_PREFIX):
+                                        _clean_ov = _clean_ov[len(_RESUME_BRIDGE_PREFIX):]
+                                    reply_override = f"{_RESUME_BRIDGE_PREFIX}{_clean_ov}"
+                                    if duplex_fsm is not None:
+                                        duplex_fsm.jev_overlap_ignores += 1
+                                        duplex_fsm.transition("SPEAK", trigger="T3,I7", action="R5", reason="jev_third_party")
+                                    logger.info("JEV semantic denoise ignored third-party overlap; resuming", call_id=call_id)
+                                elif _ov_choice == "backchannel" and _ov_prob >= 0.78:
+                                    _clean_ov = pending_reply
+                                    if _clean_ov.startswith(_RESUME_BRIDGE_PREFIX):
+                                        _clean_ov = _clean_ov[len(_RESUME_BRIDGE_PREFIX):]
+                                    reply_override = f"{_RESUME_BRIDGE_PREFIX}{_clean_ov}"
+                                    if duplex_fsm is not None:
+                                        duplex_fsm.jev_overlap_continues += 1
+                                        duplex_fsm.transition("SPEAK", trigger="T3,I2", action="R1", reason="jev_backchannel")
+                                    logger.info("JEV classified overlap as backchannel; resuming", call_id=call_id)
+                                elif _ov_choice == "pause_request" and _ov_prob >= 0.80:
+                                    if duplex_fsm is not None:
+                                        duplex_fsm.hesitation_waits += 1
+                                        duplex_fsm.transition("WAIT", trigger="T3,I4", action="R3", reason="jev_pause")
+                                    pending_reply_ts = time.monotonic()
+                                    await self._no_input_note_processing(call_id, False)
+                                    return
                         if pending_reply and not jev_reply:
                             last_jev_sellers = ()
                             last_jev_records = ()
@@ -19484,6 +19643,8 @@ class Engine:
                             except Exception:
                                 tts_rate = 8000
 
+                            if duplex_fsm is not None:
+                                duplex_fsm.transition("SPEAK", trigger="T1,I1", action="R6", reason="tts_start")
                             stream_id = await self.streaming_playback_manager.start_streaming_playback(
                                 call_id,
                                 stream_q,
@@ -20644,8 +20805,13 @@ class Engine:
 
                                         wait_task = asyncio.create_task(_run_tool_wait_ux())
 
+                                    if duplex_fsm is not None:
+                                        duplex_fsm.active_turn.tool_name = preview_canonical or name
+                                        duplex_fsm.active_turn.query = str(args.get("query") or args.get("question") or "")
                                     read_only_search = preview_canonical in (
-                                        "mcp_jooyeshgar_search_suppliers", "mcp_jooyeshgar_search_faqs",
+                                        "mcp_jooyeshgar_search_suppliers",
+                                        "mcp_jooyeshgar_search_faqs",
+                                        "jooyeshgar_ask",
                                     )
                                     tool_task = asyncio.create_task(tool.execute(args, tool_ctx))
                                     if interrupted is not None and read_only_search:
@@ -20655,6 +20821,8 @@ class Engine:
                                             if not tool_task.done() and interrupted.is_set():
                                                 tool_task.cancel()
                                                 await asyncio.gather(tool_task, return_exceptions=True)
+                                                if duplex_fsm is not None:
+                                                    duplex_fsm.tool_repairs += 1
                                                 save_interrupted_request()
                                                 return
                                         finally:
@@ -21731,6 +21899,10 @@ class Engine:
                     ingest_task.cancel()
                     stt_task.cancel()
                     await asyncio.gather(ingest_task, stt_task, return_exceptions=True)
+                    if hasattr(pipeline.llm_adapter, "clear_jev_prefetch"):
+                        pipeline.llm_adapter.clear_jev_prefetch(call_id)
+                    if duplex_fsm is not None:
+                        logger.info("Pipeline duplex FSM summary", call_id=call_id, **duplex_fsm.summary())
         except asyncio.CancelledError:
             pass
         except Exception:

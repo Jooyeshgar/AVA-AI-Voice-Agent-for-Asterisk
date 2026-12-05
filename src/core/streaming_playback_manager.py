@@ -889,6 +889,9 @@ class StreamingPlaybackManager:
                 'tap_first_window_post': bytearray(),
                 'tap_first_window_done': False,
                 'segments_played': 0,
+                'duck_target_gain': 1.0,
+                'duck_current_gain': 1.0,
+                'echo_ref_pcm': bytearray(),
                 'idle_ticks': 0,
                 'idle_cutoff_ticks': idle_cutoff_ticks,
                 'last_real_emit_ts': None,
@@ -3424,6 +3427,26 @@ class StreamingPlaybackManager:
                     if len(conns) > 1:
                         logger.debug("AudioSocket broadcast sent", call_id=call_id, stream_id=stream_id, recipients=len(conns))
                     return True
+                # Record pre-duck 8kHz PCM reference for acoustic echo guard, then apply smooth DUAL ducking.
+                if chunk and fmt in ("slin", "slin16"):
+                    if sample_rate == 8000:
+                        ref_buf = stream_info.get("echo_ref_pcm")
+                        if isinstance(ref_buf, bytearray):
+                            ref_buf.extend(chunk)
+                            if len(ref_buf) > 3840:
+                                del ref_buf[: len(ref_buf) - 3840]
+                    target_gain = float(stream_info.get("duck_target_gain", 1.0))
+                    prev_gain = float(stream_info.get("duck_current_gain", 1.0))
+                    if (target_gain < 0.999 or prev_gain < 0.999) and (len(chunk) & 1) == 0:
+                        import numpy as np
+
+                        pcm_i16 = np.frombuffer(chunk, dtype=np.int16)
+                        if pcm_i16.size:
+                            ramp = np.linspace(prev_gain, target_gain, pcm_i16.size, dtype=np.float32)
+                            scaled = np.clip(pcm_i16.astype(np.float32) * ramp, -32768.0, 32767.0)
+                            chunk = scaled.astype(np.int16).tobytes()
+                        stream_info["duck_current_gain"] = target_gain
+
                 # Normal single-conn send
                 success = await self._selected_output_transport().write(OutputFrame(
                     call_id, chunk, fmt, sample_rate, connection_id=conn_id,
@@ -4721,6 +4744,20 @@ class StreamingPlaybackManager:
         timestamp = int(time.time() * 1000)
         return f"stream:{playback_type}:{call_id}:{timestamp}"
     
+    def set_ducking(self, call_id: str, gain: float) -> None:
+        """Adjust outbound stream attenuation smoothly for transient DUAL overlap."""
+        info = self.active_streams.get(call_id)
+        if info is not None:
+            info["duck_target_gain"] = max(0.05, min(1.0, float(gain)))
+
+    def get_recent_outbound_pcm(self, call_id: str) -> bytes:
+        """Return recent pre-duck 8kHz slin16 outbound audio for echo guard."""
+        info = self.active_streams.get(call_id)
+        if not info:
+            return b""
+        buf = info.get("echo_ref_pcm")
+        return bytes(buf) if buf else b""
+
     def is_stream_active(self, call_id: str, stream_id: Optional[str] = None) -> bool:
         """Return True if the requested streaming playback is active."""
         info = self.active_streams.get(call_id)
