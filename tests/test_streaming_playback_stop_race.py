@@ -1,3 +1,4 @@
+from pathlib import Path
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -12,7 +13,7 @@ from src.core.streaming_playback_manager import StreamingPlaybackManager
 
 @pytest.mark.asyncio
 async def test_stream_audio_loop_yields_cleanup_on_stop_requested_and_logs_mulaw_at_debug(monkeypatch):
-    assert spm_mod.__file__.startswith("/tmp/wt_check/"), spm_mod.__file__
+    assert Path(spm_mod.__file__).resolve().is_relative_to(Path(__file__).resolve().parents[1])
 
     store = SessionStore()
     await store.upsert_call(CallSession(call_id="race-call", caller_channel_id="race-call"))
