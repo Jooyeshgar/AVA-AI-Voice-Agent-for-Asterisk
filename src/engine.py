@@ -20221,6 +20221,12 @@ class Engine:
                             logger.debug("Streaming STT final drain timed out", call_id=call_id)
                         await transcript_queue.put(None)
                         await dialog_task
+                    elif session.handoff_action_id or session.completion_reserved or session.pending_deferred_transfer:
+                        # Keep the existing dialog task alive until its transfer
+                        # or terminal action hands off the call.
+                        unexpected_receiver_exit = False
+                        await transcript_queue.put(None)
+                        await dialog_task
                 finally:
                     ingest_task.cancel()
                     tasks_to_cancel = []

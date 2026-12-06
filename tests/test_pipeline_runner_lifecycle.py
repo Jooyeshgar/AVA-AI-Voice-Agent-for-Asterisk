@@ -1708,11 +1708,24 @@ async def test_streaming_stt_disconnect_uses_call_failure_policy(monkeypatch, di
 
     class DisconnectingSTT(_ResultStreamingStubSTT):
         async def iter_results(self, call_id):
-            item = await self.results.get()
-            if isinstance(item, Exception):
-                raise item
-            if item is not None:
+            while True:
+                item = await self.results.get()
+                if isinstance(item, Exception):
+                    raise item
+                if item is None:
+                    return
                 yield item
+
+    handoff_started = asyncio.Event()
+    release_handoff = asyncio.Event()
+    handoff_finished = asyncio.Event()
+
+    class HoldingHandoffLLM(LLMComponent):
+        async def generate(self, call_id, transcript, context, options):
+            handoff_started.set()
+            await release_handoff.wait()
+            handoff_finished.set()
+            return LLMResponse(text="", tool_calls=[])
 
     engine = Engine(AppConfig(
         default_provider="local",
@@ -1725,7 +1738,11 @@ async def test_streaming_stt_disconnect_uses_call_failure_policy(monkeypatch, di
     ))
     engine.pipeline_orchestrator._started = True
     stt = DisconnectingSTT()
-    resolution = _StubResolution(stt_adapter=stt, stt_options={"streaming": True})
+    resolution = _StubResolution(
+        stt_adapter=stt,
+        stt_options={"streaming": True},
+        llm_adapter=HoldingHandoffLLM() if disconnect == "handoff" else _StubLLM(),
+    )
     monkeypatch.setattr(engine.pipeline_orchestrator, "get_pipeline", lambda *a, **k: resolution)
     failure = AsyncMock()
     monkeypatch.setattr(engine, "_handle_provider_start_failure", failure)
@@ -1741,8 +1758,15 @@ async def test_streaming_stt_disconnect_uses_call_failure_policy(monkeypatch, di
             await engine._pipeline_queues[session.call_id].put(None)
         else:
             if disconnect == "handoff":
+                stt.results.put_nowait("Please transfer this call")
+                await asyncio.wait_for(handoff_started.wait(), timeout=1)
                 session.handoff_action_id = "already-owned"
             stt.results.put_nowait(RuntimeError("receiver closed") if disconnect == "error" else None)
+            if disconnect == "handoff":
+                done, _ = await asyncio.wait((task,), timeout=0.05)
+                assert not done
+                release_handoff.set()
+                await asyncio.wait_for(handoff_finished.wait(), timeout=1)
         await asyncio.wait_for(asyncio.shield(task), timeout=1)
         if disconnect in {"normal_stop", "handoff"}:
             failure.assert_not_awaited()
