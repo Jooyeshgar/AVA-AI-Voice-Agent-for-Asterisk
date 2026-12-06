@@ -1699,3 +1699,54 @@ async def test_pipeline_terminal_tool_routes_captured_survey_after_farewell(monk
         assert session.completion_action['audio_drained'] is drained
     finally:
         await engine._cleanup_call(session.call_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", ["eof", "error", "normal_stop", "handoff"])
+async def test_streaming_stt_disconnect_uses_call_failure_policy(monkeypatch, disconnect):
+    from src.core.models import CallSession
+
+    class DisconnectingSTT(_ResultStreamingStubSTT):
+        async def iter_results(self, call_id):
+            item = await self.results.get()
+            if isinstance(item, Exception):
+                raise item
+            if item is not None:
+                yield item
+
+    engine = Engine(AppConfig(
+        default_provider="local",
+        providers={"local": {"enabled": True}},
+        asterisk={"host": "127.0.0.1", "username": "u", "password": "p"},
+        llm={"initial_greeting": "", "prompt": "Be helpful", "model": "gpt-4o"},
+        pipelines={"streaming": {}},
+        active_pipeline="streaming",
+        audio_transport="externalmedia",
+    ))
+    engine.pipeline_orchestrator._started = True
+    stt = DisconnectingSTT()
+    resolution = _StubResolution(stt_adapter=stt, stt_options={"streaming": True})
+    monkeypatch.setattr(engine.pipeline_orchestrator, "get_pipeline", lambda *a, **k: resolution)
+    failure = AsyncMock()
+    monkeypatch.setattr(engine, "_handle_provider_start_failure", failure)
+    call_id = f"stream-disconnect-{disconnect}"
+    session = CallSession(call_id=call_id, caller_channel_id=call_id)
+    session.pipeline_name = "streaming"
+    await engine.session_store.upsert_call(session)
+    await engine._ensure_pipeline_runner(session, forced=True)
+    task = engine._pipeline_tasks[session.call_id]
+    try:
+        await asyncio.wait_for(stt.started.wait(), timeout=2)
+        if disconnect == "normal_stop":
+            await engine._pipeline_queues[session.call_id].put(None)
+        else:
+            if disconnect == "handoff":
+                session.handoff_action_id = "already-owned"
+            stt.results.put_nowait(RuntimeError("receiver closed") if disconnect == "error" else None)
+        await asyncio.wait_for(asyncio.shield(task), timeout=1)
+        if disconnect in {"normal_stop", "handoff"}:
+            failure.assert_not_awaited()
+        else:
+            failure.assert_awaited_once_with(session)
+    finally:
+        await engine._cleanup_call(session.call_id)

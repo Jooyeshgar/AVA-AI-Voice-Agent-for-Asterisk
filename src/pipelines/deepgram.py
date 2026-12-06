@@ -506,9 +506,11 @@ class DeepgramSTTAdapter(STTComponent):
         if not session or not session.transcript_queue:
             return
 
-        while True:
+        queue = session.transcript_queue
+        # A full queue at socket close may have no room for the end marker.
+        while session.active or not queue.empty():
             try:
-                transcript = await session.transcript_queue.get()
+                transcript = await queue.get()
                 if transcript is None:
                     break
                 yield transcript

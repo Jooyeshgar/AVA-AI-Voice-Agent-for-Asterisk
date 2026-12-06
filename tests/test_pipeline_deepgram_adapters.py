@@ -263,3 +263,36 @@ def test_deepgram_config_has_eot_timeout_ms_default():
     assert cfg.eot_timeout_ms == 5000
     # Honors an explicit value too.
     assert DeepgramProviderConfig(eot_timeout_ms=3000).eot_timeout_ms == 3000
+
+
+@pytest.mark.asyncio
+async def test_stream_results_finish_when_socket_closes_with_a_full_queue(monkeypatch):
+    config = _build_app_config()
+    adapter = DeepgramSTTAdapter(
+        "deepgram_stt",
+        config,
+        DeepgramProviderConfig(**config.providers["deepgram"]),
+        session_factory=lambda: _FakeHttpSession({}),
+    )
+    websocket = _MockWebSocket()
+
+    async def connect(*args, **kwargs):
+        return websocket
+
+    monkeypatch.setattr(deepgram_module.websockets, "connect", connect)
+    await adapter.open_call("stream-close", {})
+    try:
+        await adapter.start_stream("stream-close", {}, sample_rate_hz=16000, fmt="pcm16_16k")
+        session = adapter._sessions["stream-close"]
+        queue = asyncio.Queue(maxsize=1)
+        queue.put_nowait("last final")
+        session.transcript_queue = queue
+        websocket._queue.put_nowait(None)
+        await asyncio.wait_for(session.receiver_task, timeout=1)
+        assert not session.active
+        assert queue.full()
+        async with asyncio.timeout(1):
+            results = [text async for text in adapter.iter_results("stream-close")]
+        assert results == ["last final"]
+    finally:
+        await adapter.close_call("stream-close")

@@ -18765,11 +18765,6 @@ class Engine:
                             call_id=call_id,
                             exc_info=True,
                         )
-                    finally:
-                        try:
-                            transcript_queue.put_nowait(None)
-                        except asyncio.QueueFull:
-                            pass
 
             async def dialog_worker() -> None:
                 pending_segments: List[str] = []
@@ -20199,6 +20194,7 @@ class Engine:
                 stt_recv_task: Optional[asyncio.Task] = None
                 dialog_task: Optional[asyncio.Task] = None
                 stop_called = False
+                unexpected_receiver_exit = False
 
                 try:
                     await pipeline.stt_adapter.start_stream(
@@ -20211,14 +20207,20 @@ class Engine:
                     stt_recv_task = asyncio.create_task(stt_receiver())
                     dialog_task = asyncio.create_task(dialog_supervisor())
 
-                    if stt_send_task:
-                        await stt_send_task
-                    await pipeline.stt_adapter.stop_stream(call_id)
-                    stop_called = True
-                    await asyncio.gather(
-                        *(task for task in (stt_recv_task, dialog_task) if task is not None),
-                        return_exceptions=True,
+                    await asyncio.wait(
+                        (stt_send_task, stt_recv_task), return_when=asyncio.FIRST_COMPLETED,
                     )
+                    unexpected_receiver_exit = not stt_send_task.done()
+                    if not unexpected_receiver_exit:
+                        await stt_send_task
+                        await pipeline.stt_adapter.stop_stream(call_id)
+                        stop_called = True
+                        try:
+                            await asyncio.wait_for(stt_recv_task, timeout=2.0)
+                        except asyncio.TimeoutError:
+                            logger.debug("Streaming STT final drain timed out", call_id=call_id)
+                        await transcript_queue.put(None)
+                        await dialog_task
                 finally:
                     ingest_task.cancel()
                     tasks_to_cancel = []
@@ -20228,7 +20230,22 @@ class Engine:
                             tasks_to_cancel.append(task)
                     await asyncio.gather(ingest_task, *tasks_to_cancel, return_exceptions=True)
                     if not stop_called:
-                        await pipeline.stt_adapter.stop_stream(call_id)
+                        try:
+                            await pipeline.stt_adapter.stop_stream(call_id)
+                        except Exception:
+                            logger.debug("Streaming STT stop failed", call_id=call_id, exc_info=True)
+                if (
+                    unexpected_receiver_exit
+                    and await self.session_store.get_by_call_id(call_id) is session
+                    and self._pipeline_output_allowed(call_id, session, stage="stt-disconnect")
+                    and not session.cleanup_completed
+                    and not session.caller_stasis_ended
+                    and not session.handoff_action_id
+                    and not session.completion_reserved
+                    and not session.pending_deferred_transfer
+                ):
+                    logger.warning("Streaming STT disconnected during the call", call_id=call_id)
+                    await self._handle_provider_start_failure(session)
             else:
                 stt_task = asyncio.create_task(stt_worker())
                 dialog_task = asyncio.create_task(dialog_supervisor())
