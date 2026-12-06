@@ -1,3 +1,4 @@
+from pathlib import Path
 import pytest
 from types import SimpleNamespace
 
@@ -148,7 +149,7 @@ async def test_cloud_only_pipeline_is_not_background_polled(monkeypatch):
 @pytest.mark.asyncio
 async def test_loopback_rest_pipeline_recovers_even_with_local_ai_disabled(monkeypatch):
     import src.pipelines.orchestrator as orch_mod
-    assert orch_mod.__file__.startswith("/tmp/wt_check/"), orch_mod.__file__
+    assert Path(orch_mod.__file__).resolve().is_relative_to(Path(__file__).resolve().parents[1])
 
     app_config = _build_app_config_with_one_invalid_pipeline()
     app_config.providers["local"] = {"enabled": False}
