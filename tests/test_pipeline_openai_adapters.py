@@ -1,3 +1,4 @@
+from pathlib import Path
 import asyncio
 import base64
 import json
@@ -524,7 +525,7 @@ async def test_openai_llm_stream_remembers_an_index_first_seen_on_a_known_id(int
 @pytest.mark.asyncio
 async def test_openai_llm_null_content_and_stt_call_id_and_empty_debug_logging(monkeypatch):
     import src.pipelines.openai as oai_mod
-    assert oai_mod.__file__.startswith("/tmp/wt_check/"), oai_mod.__file__
+    assert Path(oai_mod.__file__).resolve().is_relative_to(Path(__file__).resolve().parents[1])
 
     app_config = _build_app_config()
     provider_config = OpenAIProviderConfig(**app_config.providers["openai"])
