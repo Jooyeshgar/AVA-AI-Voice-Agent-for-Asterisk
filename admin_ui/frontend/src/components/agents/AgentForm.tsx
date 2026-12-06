@@ -10,6 +10,7 @@ import { isFullAgentProvider } from '../../utils/providerNaming';
 import AgentToolPicker from './AgentToolPicker';
 import {
     transferDestinationsFromConfig,
+    inactivityFallbackDestinations,
     type TransferDestination,
 } from './agentToolInventory';
 import type { AgentResourceOption } from './ResourceAccessEditor';
@@ -103,6 +104,8 @@ const AgentForm: React.FC<AgentFormProps> = ({ isOpen, onClose, onSaved, agent, 
     const [catalogError, setCatalogError] = useState(false);
     const [disabledTools, setDisabledTools] = useState<Set<string>>(new Set());
     const [transferDestinations, setTransferDestinations] = useState<TransferDestination[]>([]);
+    const [completionGlobalDefault, setCompletionGlobalDefault] = useState("hangup");
+    const [fallbackTransferEnabled, setFallbackTransferEnabled] = useState(false);
     const [googleCalendars, setGoogleCalendars] = useState<AgentResourceOption[]>([]);
     const [microsoftAccounts, setMicrosoftAccounts] = useState<AgentResourceOption[]>([]);
     const [calendlyAppointments, setCalendlyAppointments] = useState<AgentResourceOption[]>([]);
@@ -188,6 +191,7 @@ const AgentForm: React.FC<AgentFormProps> = ({ isOpen, onClose, onSaved, agent, 
     }, [isOpen, agent]);
 
     const loadConfig = async () => {
+        setFallbackTransferEnabled(false);
         setTransferDestinations([]);
         setGoogleCalendars([]);
         setMicrosoftAccounts([]);
@@ -210,10 +214,15 @@ const AgentForm: React.FC<AgentFormProps> = ({ isOpen, onClose, onSaved, agent, 
             setAvailableProfiles(profileNames);
 
             const toolsBlock = (parsed.tools as Record<string, unknown>) || {};
+            setFallbackTransferEnabled((toolsBlock.transfer as Record<string, unknown> | undefined)?.enabled !== false);
             const transferBlock = (toolsBlock.transfer as Record<string, unknown>) || {};
-            setTransferDestinations(
-                transferDestinationsFromConfig(transferBlock.destinations)
-            );
+            const hangupBlock = (toolsBlock.hangup_call as Record<string, unknown>) || {};
+            const completion = (hangupBlock.completion as Record<string, unknown>) || {};
+            setCompletionGlobalDefault(String(completion.default_next_step || 'hangup'));
+            const completionKeys = Array.isArray(completion.destination_keys) ? completion.destination_keys : [];
+            setTransferDestinations(transferDestinationsFromConfig(transferBlock.destinations).map(destination => ({
+                ...destination, completionAllowed: hangupBlock.enabled !== false && transferBlock.enabled !== false && completionKeys.includes(destination.key),
+            })));
 
             const asRecord = (value: unknown): Record<string, unknown> =>
                 value && typeof value === 'object' && !Array.isArray(value)
@@ -347,6 +356,23 @@ const AgentForm: React.FC<AgentFormProps> = ({ isOpen, onClose, onSaved, agent, 
         if (!toolState.provider && !toolState.pipeline) {
             toast.error('Choose an AI engine (a provider or a pipeline)'); return;
         }
+        const baseBody = buildPayload();
+        const changed = Object.fromEntries(Object.entries(baseBody).filter(
+            ([key, value]) => JSON.stringify(value) !== JSON.stringify(initialPayload.current[key]),
+        ));
+        const fallbackChanged = isNew || 'extra_json' in changed || 'tool_configs_json' in changed;
+        const timeoutAction = noInputString('timeout_action') || 'hangup';
+        if (fallbackChanged && !['hangup', 'transfer'].includes(timeoutAction)) {
+            toast.error('Choose a supported inbound timeout action'); return;
+        }
+        if (fallbackChanged && timeoutAction === 'transfer' && (!fallbackTransferEnabled || !fallbackDestinations.some(
+            destination => destination.key === noInputString('fallback_destination'),
+        ))) {
+            toast.error('Choose an available fallback destination within this Agent’s transfer scope'); return;
+        }
+        if (fallbackChanged && noInputString('transfer_message').trim().length > 500) {
+            toast.error('Keep the transfer message within 500 characters'); return;
+        }
         if (
             toolState.hangupMarkerStrategy !== 'inherit'
             && !toolState.hangupEndCallMarkers.some((marker) => marker.trim())
@@ -358,15 +384,10 @@ const AgentForm: React.FC<AgentFormProps> = ({ isOpen, onClose, onSaved, agent, 
         setSaving(true);
         onSavingChange?.(true);
         try {
-            const baseBody = buildPayload();
-
             if (isNew) {
                 await axios.post('/api/agents', { ...baseBody, slug: slug.trim() });
                 toast.success('Agent created');
             } else {
-                const changed = Object.fromEntries(Object.entries(baseBody).filter(
-                    ([key, value]) => JSON.stringify(value) !== JSON.stringify(initialPayload.current[key]),
-                ));
                 if (Object.keys(changed).length) await axios.patch(`/api/agents/${agent!.slug}`, changed);
                 toast.success('Agent saved');
             }
@@ -436,6 +457,9 @@ const AgentForm: React.FC<AgentFormProps> = ({ isOpen, onClose, onSaved, agent, 
 
     const noInputString = (key: string): string =>
         typeof toolState.noInput[key] === 'string' ? (toolState.noInput[key] as string) : '';
+    const fallbackDestinations = inactivityFallbackDestinations(
+        transferDestinations, toolState.transferDestinationPolicy, toolState.transferDestinationKeys,
+    );
 
     const profileOptions = [
         { value: '', label: '— default —' },
@@ -627,10 +651,11 @@ const AgentForm: React.FC<AgentFormProps> = ({ isOpen, onClose, onSaved, agent, 
                             {vc.unrecognized && (
                                 <p className="text-xs text-amber-600 dark:text-amber-500 mt-1">
                                     {vc.unrecognizedFailsClosed
-                                        ? 'This saved Deepgram voice is not in the supported Aura catalog. It is preserved for review, but calls will fail until you select a supported voice or clear the override after confirming the provider default matches.'
+                                        ? 'This saved Deepgram voice is not in the supported Deepgram catalog. It is preserved for review, but calls will fail until you select a supported voice or clear the override after confirming the provider default matches.'
                                         : 'This voice is not in the provider catalog — calls will fall back to its default voice until you pick a valid one.'}
                                 </p>
                             )}
+                            {vc.familyMismatch && <p className="text-xs text-red-600 dark:text-red-500 mt-1" role="alert">This saved voice does not match the provider TTS API version (Aura v1 or Flux v2). It is preserved for review, but calls will fail until you select a matching voice or clear the override.</p>}
                             {vc.languageMismatch && (
                                 <p
                                     className="text-xs text-red-600 dark:text-red-500 mt-1"
@@ -714,6 +739,7 @@ const AgentForm: React.FC<AgentFormProps> = ({ isOpen, onClose, onSaved, agent, 
                     <FormLabel htmlFor="agent-greeting" tooltip="First words the agent speaks when a call connects. Use {caller_name} for the caller's name.">
                         Greeting
                     </FormLabel>
+                    <p className="text-xs text-muted-foreground">This text is visible in configuration. Keep credentials in dedicated credential fields.</p>
                     <input
                         id="agent-greeting"
                         value={greeting}
@@ -768,6 +794,7 @@ const AgentForm: React.FC<AgentFormProps> = ({ isOpen, onClose, onSaved, agent, 
                     <FormLabel htmlFor="agent-prompt" tooltip="System prompt passed to the LLM. Use {company} as a placeholder for the business name.">
                         Prompt
                     </FormLabel>
+                    <p className="text-xs text-muted-foreground">This text is visible in configuration. Keep credentials in dedicated credential fields.</p>
                     <PromptToolHighlight
                         id="agent-prompt"
                         value={prompt}
@@ -790,6 +817,7 @@ const AgentForm: React.FC<AgentFormProps> = ({ isOpen, onClose, onSaved, agent, 
                     state={toolState}
                     onChange={setToolState}
                     transferDestinations={transferDestinations}
+                    completionGlobalDefault={completionGlobalDefault}
                     googleCalendars={googleCalendars}
                     microsoftAccounts={microsoftAccounts}
                     calendlyAppointments={calendlyAppointments}
@@ -877,14 +905,51 @@ const AgentForm: React.FC<AgentFormProps> = ({ isOpen, onClose, onSaved, agent, 
                             onChange={(e) => updateNoInputOverride('check_in_message', e.target.value)}
                             tooltip="Spoken through the selected provider or pipeline in this agent's configured voice."
                         />
-                        <FormInput
+                        <FormSelect
+                            id="agent-no-input-action"
+                            label="Inbound timeout action"
+                            value={noInputString('timeout_action') || 'hangup'}
+                            options={[
+                                { value: 'hangup', label: 'Hang up (default)' },
+                                { value: 'transfer', label: 'Transfer to destination' },
+                                ...(!['', 'hangup', 'transfer'].includes(noInputString('timeout_action'))
+                                    ? [{ value: noInputString('timeout_action'), label: 'Unsupported saved action — choose an option' }] : []),
+                            ]}
+                            onChange={e => updateNoInputOverride('timeout_action', e.target.value)}
+                            tooltip="Runs after the check-ins and reply grace are exhausted. Applies to inbound calls only; outbound inactivity behavior is unchanged. Saved changes apply to new calls."
+                        />
+                        {noInputString('timeout_action') === 'transfer' ? <>
+                            <FormSelect
+                                id="agent-no-input-destination"
+                                label="Fallback destination"
+                                value={noInputString('fallback_destination')}
+                                options={[
+                                    { value: '', label: 'Choose a destination' },
+                                    ...fallbackDestinations.map(destination => ({ value: destination.key,
+                                        label: `${destination.description || destination.key} (${destination.type}: ${destination.target})` })),
+                                    ...(noInputString('fallback_destination') && !fallbackDestinations.some(d => d.key === noInputString('fallback_destination'))
+                                        ? [{ value: noInputString('fallback_destination'), label: `${noInputString('fallback_destination')} (unavailable or outside scope)` }] : []),
+                                ]}
+                                onChange={e => updateNoInputOverride('fallback_destination', e.target.value)}
+                                tooltip="Choose a configured extension, queue or ring group permitted by this Agent’s transfer destination policy. Configure destinations in Tools. This does not enable AI-invoked transfers."
+                            />
+                            {!fallbackTransferEnabled && <p role="alert" className="text-sm text-destructive">Enable the transfer service in Tools before saving a fallback.</p>}
+                            <FormInput
+                                id="agent-no-input-transfer-message"
+                                label="Transfer message"
+                                value={noInputString('transfer_message')}
+                                placeholder="I still can't hear you. I'll transfer your call now."
+                                onChange={e => updateNoInputOverride('transfer_message', e.target.value)}
+                                tooltip="Spoken before the inbound fallback transfer. Leave blank for the default. A rejected or unavailable destination ends the call; an uncertain handoff is protected from an automatic hangup."
+                            />
+                        </> : <FormInput
                             id="agent-no-input-final"
                             label="Final Message"
                             value={noInputString('final_message')}
                             placeholder="Inherit global final message"
                             onChange={(e) => updateNoInputOverride('final_message', e.target.value)}
                             tooltip="Spoken immediately before the engine ends an inactive call."
-                        />
+                        />}
                     </div>
                 </details>
 

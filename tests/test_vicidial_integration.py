@@ -1604,6 +1604,11 @@ def test_store_persists_pending_dnc_actions_across_instances(tmp_path):
         "campaign_id": "TESTCAMP",
     }
 
+    result = {"external_disposition": "DNC", "external_metadata": {"finalized": True}}
+    assert first_store.mark_pending_action_workflow_completed(queued["id"])
+    assert first_store.save_pending_terminal_result(queued["id"], result)
+    assert VicidialStore(db_path).get_pending_action(queued["id"])["terminal_result"] == result
+
     assert first_store.complete_pending_action(queued["id"]) is True
     assert first_store.complete_pending_action(queued["id"]) is True
     assert VicidialStore(db_path).list_pending_actions() == []
@@ -2994,6 +2999,11 @@ async def test_missing_session_is_reconstructed_for_terminal_retry(monkeypatch):
             assert mapping_id == "map-1"
             return {"id": mapping_id, **_mapping()}
 
+        def save_pending_terminal_result(self, action_id, result):
+            assert action_id == action["id"]
+            action["terminal_result"] = result
+            return True
+
         def complete_pending_action(self, action_id):
             self.completed.append(action_id)
             return True
@@ -3074,8 +3084,8 @@ async def test_missing_session_is_reconstructed_for_terminal_retry(monkeypatch):
     assert session_store.removed == [
         "ari-missing-session",
         "ari-missing-session",
-        "ari-missing-session",
     ]
+    assert finalizer.await_count == 2
     history_store.update_external_lifecycle.assert_awaited_once()
     history_call = history_store.update_external_lifecycle.await_args
     assert history_call.args == ("ari-missing-session",)
@@ -4004,6 +4014,7 @@ def test_vicidial_tool_policy_is_scoped_to_external_calls():
 
 
 def test_agent_runtime_resolution_preserves_vicidial_destinations():
+    from src.tools.registry import ToolRegistry
     global_config = {
         "tools": {
             "transfer": {
@@ -4029,7 +4040,7 @@ def test_agent_runtime_resolution_preserves_vicidial_destinations():
     generation = SimpleNamespace(
         generation_id=1,
         config_hash="hash",
-        registry=SimpleNamespace(),
+        registry=ToolRegistry.isolated(),
         for_agent=lambda _policy: effective,
     )
     engine = Engine.__new__(Engine)
@@ -4059,3 +4070,23 @@ def test_agent_runtime_resolution_preserves_vicidial_destinations():
         session.tool_runtime_config["tools"]["vicidial"]["timezone"]
         == "America/Phoenix"
     )
+
+
+@pytest.mark.parametrize('operation', ['dnc', 'callback', 'terminal'])
+def test_pending_actions_preserve_conversation_history_identity_without_changing_dedupe(tmp_path, operation):
+    db_path = str(tmp_path / 'vicidial.db')
+    payload = {'phone_number': '13165551212', 'campaign_id': 'TESTCAMP',
+               'lead_id': '42', 'callback_datetime': '2026-12-01 12:00:00',
+               'requested_status': 'N', 'retry_terminal': {'semantic': 'ai_hangup', 'session': {'external_call_id': 'external'}}}
+    kwargs = {'operation': operation, 'connection': _connection(), 'call_id': 'raw-channel'}
+    first = VicidialStore(db_path).enqueue_pending_action(payload={**payload, 'history_call_id': 'raw-channel:conversation'}, **kwargs)
+    duplicate = VicidialStore(db_path).enqueue_pending_action(payload={**payload, 'history_call_id': 'raw-channel:conversation'}, **kwargs)
+    assert duplicate['id'] == first['id']
+    persisted = VicidialStore(db_path).list_pending_actions()
+    assert len(persisted) == 1
+    assert persisted[0]['payload']['history_call_id'] == 'raw-channel:conversation'
+    # Backfill of internal audit metadata must not create another side effect.
+    legacy = VicidialStore(db_path).enqueue_pending_action(payload=payload, **kwargs)
+    assert legacy['id'] == first['id']
+    assert legacy['payload']['history_call_id'] == 'raw-channel:conversation'
+    assert VicidialStore(db_path).list_pending_actions()[0]['payload']['history_call_id'] == 'raw-channel:conversation'

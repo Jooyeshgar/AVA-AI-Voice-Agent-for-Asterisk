@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 
 from agents_store import AgentsStore
 from api.log_events import parse_log_line
-from api.logs import _compute_related_ids, _event_matches_call, _read_container_logs_sync
+from api.logs import _call_log_channel_id, _compute_related_ids, _event_matches_call, _extract_ids_from_kv, _read_container_logs_sync
 
 router = APIRouter()
 
@@ -79,15 +79,9 @@ def _structure_only(raw: Any):
         data = json.loads(raw) if isinstance(raw, str) else raw
     except (json.JSONDecodeError, TypeError):
         return ["<unparseable>"]
-    if isinstance(data, list):
-        return [
-            item.get("name", "<tool>") if isinstance(item, dict)
-            else f"<tool len={len(item)}>" if isinstance(item, str)
-            else "<tool>"
-            for item in data
-        ]
-    if isinstance(data, dict):
-        return sorted(data.keys())
+    # A stored object key or a tool's "name" may itself contain private data.
+    if isinstance(data, (dict, list)):
+        return [f"<{type(data).__name__} entries={len(data)}>"]
     return ["<unknown>"]
 
 
@@ -299,6 +293,23 @@ def _parsed(text: str):
     return parsed
 
 
+def _contains_identifier(text: str, identifier: str) -> bool:
+    # PBX IDs include dots, colons and hyphens as well as Unicode word chars.
+    return bool(identifier) and re.search(
+        rf"(?<![\w.:-]){re.escape(identifier)}(?![\w.:-])", text,
+    ) is not None
+
+
+def _line_references_identifier(line: str, identifier: str) -> bool:
+    parsed = parse_log_line(line)
+    if parsed:
+        event, fields = parsed
+        if event.call_id or _extract_ids_from_kv(fields):
+            # An explicit different owner wins over a mention in message text.
+            return _event_matches_call(event, fields, {identifier}, set())
+    return _contains_identifier(line, identifier)
+
+
 def _filter_call_lines(text: str, call_id: str):
     parsed = _parsed(text)
     related_ids, bridge_ids = _compute_related_ids(parsed, call_id)
@@ -312,7 +323,7 @@ def _filter_call_lines(text: str, call_id: str):
             events.append(event)
     known_raw = {event.raw for event in events}
     for line in text.splitlines():
-        if call_id in line and line not in known_raw:
+        if _line_references_identifier(line, call_id) and line not in known_raw:
             matching.append(sanitize_text(line))
     return "\n".join(dict.fromkeys(matching)), events, related_ids, bridge_ids
 
@@ -322,7 +333,7 @@ def _filter_secondary_source(text: str, call_id: str) -> str:
     return "\n".join(
         sanitize_text(line)
         for line in text.splitlines()
-        if call_id in line
+        if _line_references_identifier(line, call_id)
     )
 
 
@@ -481,7 +492,8 @@ def _source_recommendations(call: Any) -> Dict[str, Any]:
 
 
 async def _call_evidence(call_id: str):
-    call = await _call_store().get_by_call_id(call_id)
+    history = await asyncio.to_thread(_call_store)
+    call = await history.get_by_call_id(call_id)
     if not call:
         raise HTTPException(status_code=404, detail="Call record not found")
     start = call.start_time or datetime.now(timezone.utc)
@@ -498,7 +510,7 @@ async def _call_evidence(call_id: str):
     raw, meta = await _read_window(
         "ai_engine", since, until, limit=CORRELATION_MAX_BYTES
     )
-    filtered, events, related_ids, bridge_ids = _filter_call_lines(raw, call_id)
+    filtered, events, related_ids, bridge_ids = _filter_call_lines(raw, _call_log_channel_id(call))
     filtered = _sanitize_call_text(filtered, call)
     filtered, call_truncated, matched_original_size = _bounded_text(filtered.encode("utf-8"))
     fmt, levels = _event_format_and_levels(filtered)
@@ -603,7 +615,7 @@ async def call_bundle(request: CallBundleRequest):
                 manifest["sources"][container] = {"selected": False}
                 continue
             text, meta = await _read_window(container, since, until)
-            text = _filter_secondary_source(text, call.call_id)
+            text = _filter_secondary_source(text, _call_log_channel_id(call))
             text = _sanitize_call_text(text, call)
             meta["matching_lines"] = len(text.splitlines()) if text else 0
             manifest["sources"][container] = meta
@@ -676,9 +688,9 @@ def _system_bundle_sync(request: SystemBundleRequest, *, deprecated: bool = Fals
 
         if request.include_config:
             try:
-                from api.config import _read_merged_config_dict
+                from api.config import _read_merged_config_dict, public_config
 
-                archive.writestr("config/current_config.sanitized.json", _json_bytes(sanitize_value(_read_merged_config_dict())))
+                archive.writestr("config/current_config.sanitized.json", _json_bytes(sanitize_value(public_config(_read_merged_config_dict()))))
             except Exception:
                 manifest["omissions"].append("Sanitized configuration was unavailable and was omitted.")
         try:

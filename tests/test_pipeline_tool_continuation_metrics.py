@@ -1,3 +1,4 @@
+from pathlib import Path
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -9,7 +10,7 @@ from src.config import AppConfig
 from src.core.models import CallSession
 from src.pipelines.base import LLMComponent, LLMResponse, STTComponent, TTSComponent
 from src.tools.base import Tool, ToolCategory, ToolDefinition
-from src.tools.registry import tool_registry
+from src.tools.registry import ToolRegistry
 
 
 class _ResultStreamingStubSTT(STTComponent):
@@ -100,7 +101,7 @@ class _StubResolution:
 
 @pytest.mark.asyncio
 async def test_tool_continuation_records_latency_and_hangup_sets_agent_hangup(monkeypatch):
-    assert eng_mod.__file__.startswith("/tmp/wt_check/"), eng_mod.__file__
+    assert Path(eng_mod.__file__).resolve().is_relative_to(Path(__file__).resolve().parents[1])
 
     cfg = AppConfig(
         default_provider="local",
@@ -116,8 +117,12 @@ async def test_tool_continuation_records_latency_and_hangup_sets_agent_hangup(mo
     engine = eng_mod.Engine(cfg)
     engine.pipeline_orchestrator._started = True
     engine.streaming_playback_manager = _FakePlaybackManager()
-    engine.playback_manager.play_audio = AsyncMock(return_value="pb-1")
-    engine.playback_manager.wait_for_playback_end = AsyncMock(return_value=True)
+    async def play_audio(*args, playback_id=None, **kwargs):
+        await engine._on_playback_finished({"playback": {"id": playback_id, "state": "done"}})
+        return playback_id
+
+    engine.playback_manager.play_audio = AsyncMock(side_effect=play_audio)
+    engine.playback_manager.on_playback_finished = AsyncMock()
     engine.ari_client.set_channel_var = AsyncMock(return_value=True)
     engine.ari_client.hangup_channel = AsyncMock(return_value=True)
     monkeypatch.setattr(engine, "_persist_call_history", AsyncMock())
@@ -125,10 +130,9 @@ async def test_tool_continuation_records_latency_and_hangup_sets_agent_hangup(mo
     terminate_mock = AsyncMock(return_value=True)
     monkeypatch.setattr(engine, "_terminate_call_after_audio", terminate_mock)
 
-    orig_lookup = tool_registry.get("lookup_item")
-    orig_hangup = tool_registry.get("hangup_call")
-    tool_registry._tools["lookup_item"] = _DummyTool("lookup_item", {"status": "success", "item": "ok"})
-    tool_registry._tools["hangup_call"] = _DummyTool("hangup_call", {"will_hangup": True, "message": "Goodbye!"})
+    registry = ToolRegistry.isolated()
+    registry.register_instance(_DummyTool("lookup_item", {"status": "success", "item": "ok"}))
+    registry.register_instance(_DummyTool("hangup_call", {"will_hangup": True, "message": "Goodbye!"}))
 
     stt = _ResultStreamingStubSTT()
 
@@ -162,6 +166,7 @@ async def test_tool_continuation_records_latency_and_hangup_sets_agent_hangup(mo
     session = CallSession(call_id=call_id, caller_channel_id=call_id)
     session.pipeline_name = "p1"
     session.context_name = "receptionist"
+    session.tool_runtime_registry = registry
     await engine.session_store.upsert_call(session)
 
     try:
@@ -175,7 +180,7 @@ async def test_tool_continuation_records_latency_and_hangup_sets_agent_hangup(mo
                 break
             await asyncio.sleep(0.02)
         latest = await engine.session_store.get_by_call_id(call_id)
-        assert len(latest.turn_latencies_ms) >= 1
+        assert len(latest.turn_latencies_ms) == 1
 
         await stt.results.put("okay goodbye now")
         for _ in range(50):
@@ -184,13 +189,7 @@ async def test_tool_continuation_records_latency_and_hangup_sets_agent_hangup(mo
             await asyncio.sleep(0.02)
         assert terminate_mock.await_count == 1
         assert terminate_mock.await_args.kwargs.get("call_outcome") == "agent_hangup"
+        assert terminate_mock.await_args.kwargs["audio_drain_confirmed"] is True
+        assert terminate_mock.await_args.kwargs["expected_session"] is session
     finally:
-        if orig_lookup is None:
-            tool_registry._tools.pop("lookup_item", None)
-        else:
-            tool_registry._tools["lookup_item"] = orig_lookup
-        if orig_hangup is None:
-            tool_registry._tools.pop("hangup_call", None)
-        else:
-            tool_registry._tools["hangup_call"] = orig_hangup
         await engine._cleanup_call(call_id)

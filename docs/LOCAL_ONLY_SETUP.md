@@ -8,6 +8,24 @@ This is the **canonical guide** for all local deployment topologies:
 - [GPU (same machine)](#topology-2-gpu-same-machine) — Asterisk + AI engine + GPU inference on one box
 - [Split-Server (remote GPU)](#topology-3-split-server-remote-gpu) — PBX on one machine, GPU inference on another
 
+### CPU image security updates
+
+Rebuild installed CPU Local AI images with their original backend flags. Both
+stages install `libzstd1` and require `1.5.7+dfsg-1+deb13u1` or later to
+address an information disclosure in Zstandard decompression.
+[Debian advisory for CVE-2026-124851](https://security-tracker.debian.org/tracker/CVE-2026-124851)
+
+Both stages also require `libc6` and `libc-bin` at `2.41-12+deb13u5` or later.
+These checks apply with cached base images and with native-build backends
+disabled. If the build reports an older package, check that the configured
+Trixie security mirror is up to date, then rebuild. Preserve model volumes and
+configuration, build the replacement before recreation, drain calls, and keep
+unused services stopped.
+
+These package floors apply to the Debian Trixie CPU image. The Ubuntu CUDA
+image, Bookworm services and Python dependencies have separate security
+updates and validation.
+
 ## Overview
 
 For authenticated batch uploads using your installed local STT backend, see the
@@ -162,6 +180,31 @@ the managed interpreter during the build; the runtime contains the interpreter
 and venv at the same paths, without requiring uv or host Python. Both stages
 point Python TLS at Ubuntu's maintained CA bundle. Native GPU
 inference still requires the NVIDIA driver/toolkit and separate hardware testing.
+
+<a id="v774-dependency-and-gpu-compatibility"></a>
+
+#### v7.7.5 dependency and GPU compatibility
+
+The dependency set introduced in v7.7.4 remains in v7.7.5. Rebuild installed
+Local AI images with the original backend flags when upgrading from an older image to receive
+Torch 2.13.0, TorchAudio 2.11.0, Transformers 5.10.1 and Hugging Face Hub 1.27.0.
+Both Dockerfiles constrain optional installs to the shared pins. MeloTTS includes
+SoXR for its BERT path, and the existing T-one source revision is adapted to Hub
+1.x. Faster-Whisper can reuse its persistent model cache after an HTTPX proxy
+connection failure; a missing cache still needs model access.
+
+Torch and TorchAudio in the CUDA image use official CUDA 12.6 (`cu126`) wheels;
+the image base remains CUDA 12.4.1/cuDNN and managed Python 3.11.15. Hosted GPU
+packaging checks cover installed versions, imports, cuDNN loading, resampling
+and llama.cpp linkage on a CPU runner. They do not establish physical-GPU
+inference or compatibility with every installed NVIDIA driver. Preserve your
+previous image/model set and qualify the selected hardware/backends before
+rollout. The [v7.7.5 matrix](baselines/golden/v7.7.5-validation-matrix.md) records
+existing evidence and the maintainer's waiver of additional deployment, runtime,
+live-call and upgrade testing only. Required CI, image and security checks remain
+mandatory publication gates; this waiver does not satisfy or waive them.
+Only load trusted model artifacts; the dependency update does not make arbitrary
+model code or pickle files safe.
 
 > AVA's supported GPU image is NVIDIA CUDA-only. AMD/ROCm and Apple Metal are
 > not currently implemented by the Docker deployment path; those hosts must use
@@ -606,6 +649,8 @@ Models are **not bundled** in Docker images. Download them via:
   - `SHERPA_OFFLINE_PREROLL_MS=350`
   - `SHERPA_OFFLINE_DEBUG_SEGMENTS=true` for targeted diagnostics only
 - See [Sherpa-ONNX Models](https://github.com/k2-fsa/sherpa-onnx/releases)
+
+<a id="sherpa-onnx-offline-sensevoice-vad-gated-multilingual"></a>
 
 **Sherpa-ONNX Offline SenseVoice** (VAD-gated, multilingual):
 - `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17` (~155 MB, original SenseVoiceSmall export; Chinese, English, Japanese, Korean, Cantonese)

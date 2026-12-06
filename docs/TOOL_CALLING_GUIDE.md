@@ -1,6 +1,6 @@
 # Tool Calling Guide
 
-**Version**: 7.7.3<br>
+**Version**: 7.7.5<br>
 **Status**: Provider-specific qualification (see setup guides)<br>
 **Last Updated**: October 2026
 
@@ -284,6 +284,7 @@ AI: "Transferring you to Sales team ring group now."
 
 **Technical Implementation**:
 - Transfer tools can defer the ARI action until caller-facing playback completes, so the handoff sentence is not cut off
+- Deferred blind transfers report failure if admission is rejected before predial preparation or when preparation finishes; a competing transfer or completion owner is preserved.
 - Dialplan context precedence is `destinations.<key>.dialplan_context`, then the type default (`extension_context`, `queue_context`, `ringgroup_context`), then built-in FreePBX defaults
 - Queue/Ring Group transfers use `continue` (channel leaves Stasis, `transfer_active` flag prevents premature hangup)
 - All transfer types verified in production
@@ -1168,7 +1169,13 @@ announcement, which use `handoff.start_timeout_sec`, or to modular pipelines,
 which commit after their own announcement. When it fires the engine logs
 `deferred_transfer_watchdog_commit` with the call id and action id.
 
-The provider can still generate the repeated turn, so its transcript may show
+Grok always sends the deferred blind-transfer result. If the completed, uninterrupted
+parent response began with the full handoff message, Grok skips the follow-up
+speech request and the engine drains the existing playback. This applies to
+the default transfer message and custom announcements. A tool-first response,
+partial match, or transfer error keeps the usual spoken reply.
+
+Other providers can still generate the repeated turn, so their transcripts may show
 the handoff twice. With opt-in Google Developer long-response playback, repeats
 queued before the commit begins can still be heard.
 
@@ -1470,6 +1477,15 @@ phrase can still match ordinary speech, so choose custom markers carefully.
 
 
 ### Optional transfer announcement waiting (#743)
+
+With Grok, caller speech does not flush a completed response's buffered handoff
+while its blind transfer remains pending (#909). This applies with announcement
+waiting enabled or disabled and includes platform VAD/TalkDetect interruptions.
+Audio still drains under the existing bounded transfer deadline. Explicit
+`cancel_transfer`, transfer failure, and call cleanup release this protection;
+normal barge-in resumes when the pending action is cleared. Speech still being
+generated retains xAI server-VAD interruption behavior. This protection does not
+prove that the caller heard the announcement.
 
 Under **Tools → Transfer**, enable **Wait for transfer announcement** and enter
 an announcement. Destinations and Live Agents can inherit that sentence, disable
@@ -2092,7 +2108,7 @@ Tools written once, work with any provider.
 ---
 
 **Last Updated**: October 2026<br>
-**Version**: 7.7.3<br>
+**Version**: 7.7.5<br>
 **Status**: Provider-specific qualification (see setup guides)
 
 
@@ -2176,3 +2192,8 @@ do not break a shared PBX or create real voicemail/campaign traffic to simulate
 409/503 responses. See the official [channel API](https://docs.asterisk.org/Latest_API/API_Documentation/Asterisk_REST_Interface/Channels_REST_API/)
 and [playback API](https://docs.asterisk.org/Latest_API/API_Documentation/Asterisk_REST_Interface/Playbacks_REST_API/)
 for the continue, DELETE and playback-ID contracts.
+
+
+## Conversation completion and IVR return
+
+`hangup_call` optionally accepts `next_step` to route after the farewell. For optional surveys, offer first, select the approved survey key after acceptance, and explicitly select `hangup` after a decline. Use `blind_transfer` with a configured dialplan destination for a mid-conversation return to an IVR. See [Conversation completion](Conversation-Completion.md) for UI setup, scoped configuration, prompts and recovery.

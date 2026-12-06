@@ -20,7 +20,7 @@ from weakref import WeakValueDictionary
 from collections import deque
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from typing import Callable, TYPE_CHECKING, Dict, Any, Optional, List, Set, Tuple, Callable
+from typing import TYPE_CHECKING, Dict, Any, Optional, List, Set, Tuple, Callable
 
 # Simple audio capture system removed - not used in production
 
@@ -43,6 +43,7 @@ from pydantic import ValidationError
 from .config import (
     AppConfig,
     load_config,
+    validate_provider_settings,
     LocalProviderConfig,
     DeepgramProviderConfig,
     GoogleProviderConfig,
@@ -50,6 +51,7 @@ from .config import (
     GrokProviderConfig,
 )
 from .config_apply import classify_config_change
+from .config.normalization import ConfigValidationError
 from .config.provider_instances import (
     FULL_AGENT_KINDS,
     provider_kind,
@@ -175,6 +177,49 @@ logger = get_logger(__name__)
 
 class _PipelinePlaybackInterrupted(RuntimeError):
     """The caller interrupted a pipeline stream while its producer was backpressured."""
+
+
+class _PipelineUtteranceBuffer:
+    """Bound speech uploads using canonical PCM16 frames, retaining short preroll."""
+
+    def __init__(self, options):
+        self.threshold = int(options.get("segment_energy_threshold", 600))
+        self.silence_ms = int(options.get("segment_silence_ms", 600))
+        self.pending = bytearray()
+        self.preroll = bytearray()
+        self.audio = bytearray()
+        self.speech_ms = self.quiet_ms = 0
+
+    def feed(self, audio):
+        self.pending.extend(audio)
+        ready = []
+        # 20 ms, PCM16 mono at 16 kHz. Frame-sized energy avoids averaging
+        # short speech away when the transport batches several frames.
+        while len(self.pending) >= 640:
+            frame = bytes(self.pending[:640])
+            del self.pending[:640]
+            speech = audioop.rms(frame, 2) >= self.threshold
+            if not self.audio and not speech:
+                self.preroll.extend(frame)
+                del self.preroll[:-6400]  # 200 ms
+                continue
+            if not self.audio:
+                self.audio.extend(self.preroll)
+                self.preroll.clear()
+            self.audio.extend(frame)
+            self.speech_ms += 20 if speech else 0
+            self.quiet_ms = 0 if speech else self.quiet_ms + 20
+            if self.quiet_ms >= self.silence_ms or len(self.audio) >= 480000:  # 15 s
+                utterance = self.flush()
+                if utterance:
+                    ready.append(utterance)
+        return ready
+
+    def flush(self):
+        audio = bytes(self.audio) if self.speech_ms >= 120 else b""
+        self.audio.clear()
+        self.speech_ms = self.quiet_ms = 0
+        return audio
 
 # Modular STT uses one canonical, headerless audio bus. Transport-specific
 # audio is converted to this format before it enters the pipeline queue.
@@ -1184,12 +1229,14 @@ class Engine:
         # LOW-CH1: warm the call-history store off the event loop so the first call's
         # teardown doesn't pay a synchronous _init_db() (mkdir/connect/CREATE) on the loop.
         try:
-            from src.core.call_history import get_call_history_store
-            await asyncio.get_event_loop().run_in_executor(None, get_call_history_store)
+            from src.core.call_history import get_call_history_store_async
+            await get_call_history_store_async()
         except Exception:
             logger.debug("Call-history store warm-up failed", exc_info=True)
         # Call-history retention cleanup (HIGH-7): only runs when retention is set
         # (CALL_HISTORY_RETENTION_DAYS>0); otherwise the loop idles and exits.
+        if not getattr(self, "_completion_recovery_task", None):
+            self._completion_recovery_task = asyncio.create_task(self._completion_recovery_loop())
         if not getattr(self, "_calendly_recovery_task", None):
             from .tools.business.calendly_service import recovery_loop
             self._calendly_recovery_task = asyncio.create_task(recovery_loop())
@@ -1446,7 +1493,8 @@ class Engine:
         if not session:
             return False
         return bool(
-            getattr(session, "transfer_active", False)
+            getattr(session, "fax_handoff", False)
+            or getattr(session, "transfer_active", False)
             or getattr(session, "transfer_state", None)
             or getattr(session, "transfer_destination", None)
         )
@@ -1469,6 +1517,11 @@ class Engine:
             override = getattr(context_config, "no_input", None) if context_config else None
             if isinstance(override, dict):
                 merged.update({k: v for k, v in override.items() if v is not None})
+            # Routing is per-agent and inbound-only; it never inherits globally.
+            merged["timeout_action"] = (
+                override.get("timeout_action", "hangup")
+                if isinstance(override, dict) and not session.is_outbound else "hangup"
+            )
             # Outbound protection is intentionally per-agent/context opt-in.
             # A global outbound_enabled value must never change active campaigns.
             if bool(getattr(session, "is_outbound", False)):
@@ -2794,8 +2847,8 @@ class Engine:
         costs nothing on installs that don't configure retention. Runs once shortly
         after startup, then daily."""
         try:
-            from src.core.call_history import get_call_history_store
-            store = get_call_history_store()
+            from src.core.call_history import get_call_history_store_async
+            store = await get_call_history_store_async()
             if getattr(store, "_retention_days", 0) <= 0:
                 logger.debug("Retention cleanup disabled (CALL_HISTORY_RETENTION_DAYS unset)")
                 return
@@ -2894,6 +2947,7 @@ class Engine:
         call_id = str(action.get("call_id") or action.get("id") or "pending-action")
         operation = str(action.get("operation") or "").strip().lower()
         replay = CallSession(call_id=call_id, caller_channel_id=call_id)
+        replay.history_call_id = payload.get("history_call_id") or call_id
         replay.external_platform = "vicidial"
         replay.external_connection = connection
         replay.external_mapping = {}
@@ -2905,7 +2959,7 @@ class Engine:
         replay.external_disposition_payload = {
             key: value
             for key, value in payload.items()
-            if key not in {"requested_status", "retry_terminal"}
+            if key not in {"requested_status", "retry_terminal", "history_call_id"}
         }
         replay.external_session = VicidialSessionInfo(
             external_call_id=str(action.get("external_call_id") or ""),
@@ -2924,6 +2978,21 @@ class Engine:
         """Run one current action while its per-call lifecycle lock is held."""
         action_id = str(action.get("id") or "").strip()
         operation = str(action.get("operation") or "").strip().lower()
+        call_id = str(action.get("call_id") or "").strip()
+
+        async def persist_history(result):
+            from src.core.call_history import get_call_history_store_async
+
+            history = await get_call_history_store_async()
+            if not await history.update_external_lifecycle((action.get("payload") or {}).get("history_call_id") or call_id, retry_action_id=action_id, **result):
+                raise RuntimeError("VICIdial retry result could not be persisted to Call History")
+
+        if "terminal_result" in action:
+            await persist_history(action["terminal_result"])
+            if not store.complete_pending_action(action_id):
+                raise RuntimeError("VICIdial retry record could not be completed")
+            return
+
         connection = dict(action.get("connection") or {})
         payload = dict(action.get("payload") or {})
         connection_id = str(connection.get("id") or "").strip()
@@ -2964,7 +3033,6 @@ class Engine:
                 )
 
         retry_terminal = payload.get("retry_terminal")
-        call_id = str(action.get("call_id") or "").strip()
         if isinstance(retry_terminal, dict) and call_id:
             session = await self.session_store.get_by_call_id(call_id)
             reconstructed_session = False
@@ -2985,6 +3053,7 @@ class Engine:
                         "VICIdial terminal retry session snapshot is unavailable"
                     )
                 session = CallSession(call_id=call_id, caller_channel_id=call_id)
+                session.history_call_id = payload.get("history_call_id") or call_id
                 session.external_platform = "vicidial"
                 session.external_connection = connection
                 mapping_id = str(terminal_session.get("mapping_id") or "").strip()
@@ -3008,7 +3077,7 @@ class Engine:
                 session.external_disposition_payload = {
                     key: value
                     for key, value in payload.items()
-                    if key != "retry_terminal"
+                    if key not in {"retry_terminal", "history_call_id"}
                 }
                 session.external_disposition_payload.update(
                     {
@@ -3068,56 +3137,21 @@ class Engine:
                             ),
                         )
                         if finalized and reconstructed_session:
-                            from src.core.call_history import get_call_history_store
-
-                            history_store = get_call_history_store()
-                            history_updated = (
-                                await history_store.update_external_lifecycle(
-                                    call_id,
-                                    external_disposition=getattr(
-                                        session, "external_disposition", None
-                                    ),
-                                    external_metadata={
-                                        "session": getattr(
-                                            session, "external_session", {}
-                                        ) or {},
-                                        "mapping_id": (
-                                            getattr(
-                                                session, "external_mapping", {}
-                                            ) or {}
-                                        ).get("id"),
-                                        "mapping_name": (
-                                            getattr(
-                                                session, "external_mapping", {}
-                                            ) or {}
-                                        ).get("name"),
-                                        "events": getattr(
-                                            session, "external_events", []
-                                        ) or [],
-                                        "requested_disposition": getattr(
-                                            session,
-                                            "external_requested_disposition",
-                                            None,
-                                        ),
-                                        "disposition_label": getattr(
-                                            session,
-                                            "external_disposition_label",
-                                            None,
-                                        ),
-                                        "finalized": bool(
-                                            getattr(
-                                                session,
-                                                "external_finalized",
-                                                False,
-                                            )
-                                        ),
-                                    },
-                                )
-                            )
-                            if not history_updated:
-                                raise RuntimeError(
-                                    "VICIdial retry result could not be persisted to Call History"
-                                )
+                            result = {
+                                "external_disposition": session.external_disposition,
+                                "external_metadata": {
+                                    "session": session.external_session or {},
+                                    "mapping_id": (session.external_mapping or {}).get("id"),
+                                    "mapping_name": (session.external_mapping or {}).get("name"),
+                                    "events": session.external_events or [],
+                                    "requested_disposition": session.external_requested_disposition,
+                                    "disposition_label": session.external_disposition_label,
+                                    "finalized": bool(session.external_finalized),
+                                },
+                            }
+                            if not store.save_pending_terminal_result(action_id, result):
+                                raise RuntimeError("VICIdial terminal result could not be checkpointed")
+                            await persist_history(result)
                     finally:
                         if reconstructed_session:
                             await self.session_store.remove_call(call_id)
@@ -4296,6 +4330,7 @@ class Engine:
             "_pipeline_readiness_task",
             "_retention_cleanup_task",
             "_calendly_recovery_task",
+            "_completion_recovery_task",
             "_vicidial_action_retry_task",
         ):
             try:
@@ -4525,6 +4560,7 @@ class Engine:
                 continue
             self.provider_kinds[name] = kind
             try:
+                validate_provider_settings(self.config.providers, provider_names={name})
                 issues = self._audit_provider_config(name, provider_config_data)
                 if issues:
                     self.provider_alignment_issues[name] = issues
@@ -4939,7 +4975,7 @@ class Engine:
             logger.info("🎯 HYBRID ARI - Processing caller channel", channel_id=channel_id)
             if channel_id:
                 self._seen_caller_stasis_channels.add(channel_id)
-            await self._handle_caller_stasis_start_hybrid(channel_id, channel)
+            await self._handle_caller_stasis_start_hybrid(channel_id, {**channel, "_stasis_entry_id": event.get("timestamp")})
         elif self._is_local_channel(channel):
             # Local channels are helper legs (e.g., transfers) and should be mapped back
             # to a real caller channel.
@@ -6484,6 +6520,7 @@ class Engine:
                 connection=connection,
                 payload={
                     "requested_status": status,
+                    "history_call_id": getattr(session, "history_call_id", None) or session.call_id,
                     "retry_terminal": {
                         "semantic": terminal_semantic,
                         "operation_reason": operation_reason,
@@ -6870,6 +6907,16 @@ class Engine:
             )
         return bool(confirmed_status)
 
+    @staticmethod
+    def _stasis_instant(value) -> Optional[float]:
+        if not isinstance(value, str):
+            return None
+        try:
+            instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return instant.timestamp() if instant.tzinfo else None
+        except ValueError:
+            return None
+
     async def _handle_caller_stasis_start_hybrid(self, caller_channel_id: str, channel: dict):
         """Handle caller channel entering Stasis - Hybrid ARI approach."""
         caller_info = channel.get('caller', {})
@@ -6894,9 +6941,51 @@ class Engine:
         
         # Check if call is already in progress
         existing_session = await self.session_store.get_by_call_id(caller_channel_id)
+        entry_id = channel.get("_stasis_entry_id")
+        entry_instant = self._stasis_instant(entry_id)
+        previous_instant = self._stasis_instant(getattr(existing_session, "_stasis_entry_id", None))
+        if (existing_session and self._session_was_transferred(existing_session)
+                and entry_instant is not None and previous_instant is not None
+                and entry_instant > previous_instant
+                and not existing_session.cleanup_in_progress
+                and caller_channel_id not in _cleanup_in_progress):
+            # A distinct subsequent StasisStart proves re-entry even if the old
+            # StasisEnd was lost. Cleanup retains transferred caller ownership.
+            await self._cleanup_call(caller_channel_id, expected_session=existing_session)
+            existing_session = await self.session_store.get_by_call_id(caller_channel_id)
+        if caller_channel_id in _cleanup_in_progress or (existing_session and (existing_session.cleanup_in_progress or self._session_was_transferred(existing_session))):
+            # Session removal precedes final media/capture cleanup. Wait for both
+            # owners before admitting a returning live channel.
+            previous_owner = existing_session
+            observations = 0
+            while True:
+                await asyncio.sleep(0.1)
+                current = await self.session_store.get_by_call_id(caller_channel_id)
+                if current is not None and current is not previous_owner:
+                    return  # Another StasisStart already admitted this entry.
+                if caller_channel_id not in _cleanup_in_progress and current is None:
+                    existing_session = None
+                    break
+                observations += 1
+                if observations >= 300:
+                    logger.error("Returning Stasis entry blocked by retired owner; inspect PBX", call_id=caller_channel_id)
+                    return
+                if observations % 50 == 0:
+                    try:
+                        live = await asyncio.wait_for(self.ari_client.send_command(
+                            "GET", f"channels/{caller_channel_id}", tolerate_statuses=[404]), timeout=1.0)
+                        if isinstance(live, dict) and (live.get("status") == 404 or
+                                str((live.get("dialplan") or {}).get("app_name") or "").lower() not in {"", "stasis"}):
+                            return
+                    except Exception:
+                        pass  # Retain admission until the old owner retires or PBX confirms departure.
         if existing_session:
             logger.warning("🎯 HYBRID ARI - Caller already in progress", channel_id=caller_channel_id)
             return
+
+        seen = getattr(self, "_seen_caller_stasis_channels", None)
+        if seen is not None:
+            seen.add(caller_channel_id)  # Old cleanup may have removed the returning entry.
 
         if getattr(getattr(self, "config", None), "audio_transport", None) == "websocket":
             # Honor the short freshness window; a forced ARI round trip on
@@ -6956,9 +7045,14 @@ class Engine:
                 status="connected",
                 start_time=datetime.now(timezone.utc)  # Track call start time (UTC for consistent storage)
             )
+            # Every AI conversation has an independent durable History key,
+            # including first entry. Do not rely on a best-effort PBX variable.
+            session.history_call_id = f"{caller_channel_id}:{session.conversation_id}"
+            session._stasis_entry_id = channel.get("_stasis_entry_id")
+            _cleanup_completed_at.pop(caller_channel_id, None)
             session.tool_runtime_generation = getattr(self, "_tool_generation", None)
-            self._resolve_session_tool_runtime(session)
             session.is_outbound = bool(is_outbound)
+            self._resolve_session_tool_runtime(session)
             # Per-provider VAD decision: local VAD active only when appropriate for this provider
             use_local = self._should_use_local_vad(session.provider_name)
             session.enhanced_vad_enabled = bool(self.vad_manager) and use_local
@@ -7925,7 +8019,8 @@ class Engine:
             return
 
         action = dict(getattr(session, "current_action", None) or {})
-        if action.get("type") != "predial_transfer":
+        if (action.get("type") != "predial_transfer" or session.cleanup_in_progress or session.cleanup_completed
+                or (len(args) > 3 and action.get("deferred_action_id") != args[-1])):
             logger.info(
                 "Predial transfer answered but no matching action is active; hanging up destination leg",
                 call_id=caller_id,
@@ -7941,7 +8036,7 @@ class Engine:
         if destination_key and not action.get("destination_key"):
             action["destination_key"] = destination_key
         session.current_action = action
-        await self._save_session(session)
+        await self._save_session(session, require_current=True)
 
         logger.info(
             "Predial transfer destination answered",
@@ -8153,11 +8248,14 @@ class Engine:
         call_id = session.call_id
         self._release_deferred_predial_hangup_ownership(predial_channel_id)
         try:
-            latest = await self.session_store.get_by_call_id(call_id) or session
+            latest = await self.session_store.get_by_call_id(call_id)
+            if latest is not session:
+                return
             action = dict(getattr(latest, "current_action", None) or {})
-            if action.get("type") == "predial_transfer" and not action.get("bridged"):
+            if (action.get("type") == "predial_transfer" and not action.get("bridged")
+                    and action.get("predial_channel_id") == predial_channel_id):
                 latest.current_action = None
-                await self._save_session(latest)
+                await self._save_session(latest, require_current=True)
         except Exception:
             logger.debug(
                 "Failed to clear unbridged predial transfer state",
@@ -9069,6 +9167,7 @@ class Engine:
                 reason="local_asterisk_farewell",
                 call_outcome="agent_hangup",
                 audio_already_drained=True,
+                audio_drain_confirmed=playback_state == "done",
             )
         finally:
             self._release_local_asterisk_farewell(call_id)
@@ -10255,6 +10354,7 @@ class Engine:
         """Append terminal evidence without rewriting the initiating tool result."""
         origin = action.get("_tool_history_origin") or {}
         await record_in_call_tool_result(
+            expected_session=session,
             session_store=self.session_store,
             call_id=session.call_id,
             tool_call_id=origin.get("tool_call_id") or action.get("id") or action.get("agent_channel_id"),
@@ -10580,6 +10680,53 @@ class Engine:
             )
             raise
 
+    def _note_fax_handoff(self, session: CallSession, channel: dict, *, source: str) -> bool:
+        """Preserve only an inbound caller with Asterisk fax-routing evidence."""
+        from .core.fax_handoff import fax_dialplan
+
+        if (channel.get("id") != session.caller_channel_id
+                or getattr(session, "is_outbound", False)
+                or getattr(session, "external_platform", None)):
+            return False
+        if getattr(session, "fax_handoff", False):
+            return True
+        evidence = fax_dialplan(channel, stasis_ended=bool(session.caller_stasis_ended))
+        if evidence is None:
+            return False
+        # Mutate the current session in place before any await: concurrent cleanup
+        # and delayed terminal callbacks share this owner. Do not upsert a stale
+        # session after cleanup has removed it.
+        session.fax_handoff = True
+        session.call_outcome = "transferred"
+        session.transfer_destination = f"fax:{evidence['context']},{evidence['extension']}"
+        session.audio_diagnostics["dialplan_handoff"] = {"reason": "fax", "source": source, **evidence}
+        logger.info("Caller handed off to fax dialplan", call_id=session.call_id, source=source, **evidence)
+        return True
+
+    async def _refresh_fax_handoff(self, session: CallSession) -> bool:
+        """Bound the lookup; an error or missing channel is not handoff proof."""
+        if getattr(session, "fax_handoff", False):
+            return True
+        if getattr(session, "is_outbound", False) or getattr(session, "external_platform", None):
+            return False
+        if self._session_was_transferred(session):
+            return False
+        try:
+            channel = await asyncio.wait_for(
+                self.ari_client.send_command(
+                    "GET", f"channels/{session.caller_channel_id}", tolerate_statuses=[404]
+                ),
+                timeout=0.3,
+            )
+            if isinstance(channel, dict):
+                self._note_fax_handoff(session, channel, source="channel_lookup")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("Fax handoff lookup unavailable", call_id=session.call_id)
+        # A StasisEnd handler may have observed the redirect during the lookup.
+        return bool(getattr(session, "fax_handoff", False))
+
     async def _handle_stasis_end(self, event: dict):
         """Handle StasisEnd event and clean up call resources."""
         try:
@@ -10592,7 +10739,7 @@ class Engine:
             if channel_id in self._outbound_awaiting_amd_channel_ids:
                 logger.debug("Ignoring StasisEnd during outbound AMD hop", channel_id=channel_id)
                 return
-            await self._cleanup_call(channel_id)
+            await self._cleanup_call(channel_id, stasis_end_channel=channel, stasis_end_timestamp=event.get("timestamp"))
         except Exception as exc:
             logger.error("Error handling StasisEnd", error=str(exc), exc_info=True)
 
@@ -11049,7 +11196,10 @@ class Engine:
             logger.debug("ChannelTalkingFinished handler failed", ari_event=event, exc_info=True)
 
     async def _cleanup_call(
-        self, channel_or_call_id: str, *, force_caller_hangup: bool = False
+        self, channel_or_call_id: str, *, force_caller_hangup: bool = False,
+        stasis_end_channel: Optional[dict] = None,
+        expected_session: Optional[CallSession] = None,
+        stasis_end_timestamp: Optional[str] = None,
     ) -> None:
         """Shared cleanup for StasisEnd/ChannelDestroyed paths."""
         resolved_call_id = None  # Track for finally block cleanup
@@ -11058,6 +11208,12 @@ class Engine:
         try:
             # Resolve session by call_id first, then fallback to channel lookup.
             session = await self.session_store.get_by_call_id(channel_or_call_id)
+            if expected_session is not None and session is not expected_session:
+                return
+            ended_at = self._stasis_instant(stasis_end_timestamp)
+            entered_at = self._stasis_instant(getattr(session, "_stasis_entry_id", None))
+            if (session and ended_at is not None and entered_at is not None and ended_at < entered_at):
+                return  # Delayed departure from the previous entry on this channel.
             if not session:
                 session = await self.session_store.get_by_channel_id(channel_or_call_id)
             if not session:
@@ -11184,6 +11340,11 @@ class Engine:
 
             call_id = session.call_id
             resolved_call_id = call_id  # Save for finally block
+            if (stasis_end_channel is not None
+                    and stasis_end_channel.get("id") == session.caller_channel_id):
+                session.caller_stasis_ended = True
+                session.cleanup_in_progress = True
+                self._note_fax_handoff(session, stasis_end_channel, source="stasis_end")
 
             # Completed guard: some late events (e.g., streaming/playback teardown) can re-upsert
             # the session after cleanup, which may cause cleanup (and email sends) to run twice.
@@ -11206,6 +11367,8 @@ class Engine:
             
             # In-memory re-entrancy guard - use lock for atomicity (AAVA-148)
             async with _cleanup_lock:
+                if await self.session_store.get_by_call_id(call_id) is not session:
+                    return  # A new entry won while cleanup awaited its claim.
                 if attended_agent_cleanup:
                     # Replacement adoption may have won while this handler
                     # awaited session resolution/the cleanup lock. Only the
@@ -11234,6 +11397,8 @@ class Engine:
             from src.core.pre_call_hold import stop_pre_call_holds
             await stop_pre_call_holds(session)
             logger.info("Cleaning up call", call_id=call_id)
+            if getattr(session, "caller_stasis_ended", False):
+                await self._refresh_fax_handoff(session)
             
             # Calculate call duration early (keep _call_start_times entry until after post-call tools)
             call_duration_seconds = 0
@@ -11260,7 +11425,10 @@ class Engine:
             # Determine call outcome based on session state
             call_outcome = str(getattr(session, "call_outcome", "") or "").strip() or "caller_hangup"
             try:
-                if getattr(session, "voicemail_handoff_outcome", None) in {"pending", "indeterminate"}:
+                if (session.no_input_state.get("action_result") in {"pending", "indeterminate"}
+                        and getattr(session, "transfer_active", False)):
+                    call_outcome = "error"  # Handoff was not confirmed before cleanup.
+                elif getattr(session, "voicemail_handoff_outcome", None) in {"pending", "indeterminate"}:
                     call_outcome = "error"
                 elif call_outcome == "caller_hangup" and self._session_was_transferred(session):
                     call_outcome = "transferred"
@@ -11268,6 +11436,22 @@ class Engine:
                     call_outcome = "agent_hangup"  # AI agent initiated hangup via hangup_call tool
             except Exception:
                 pass
+
+            if getattr(session, "transfer_state", None) == "conversation_completion":
+                dispatch = getattr(session, "_completion_dispatch_state", {})
+                settled = dispatch.get("settled")
+                if dispatch.get("started") and settled is not None and not settled.is_set():
+                    try:
+                        await asyncio.wait_for(settled.wait(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        pass
+                if dispatch.get("outcome") == "accepted":
+                    call_outcome = "transferred"
+                    session.transfer_destination = session.completion_action.get("next_step")
+                elif dispatch.get("started"):
+                    call_outcome = "error"  # PBX acceptance was unconfirmed when this report froze.
+                elif call_outcome == "transferred":
+                    call_outcome = "caller_hangup" if session.caller_stasis_ended else "agent_hangup"
 
             # Persist call_outcome onto the session BEFORE running any end-of-call tools,
             # so email_summary/request_transcript templates can reliably reference it.
@@ -11411,7 +11595,6 @@ class Engine:
 
             # Check if call was transferred to dialplan (e.g., queue transfer)
             # If so, skip hanging up the caller channel
-            transfer_active = getattr(session, 'transfer_active', False)
             
             # Tear down bridge.
             bridge_id = session.bridge_id
@@ -11462,6 +11645,8 @@ class Engine:
                     ],
                 )
             ):
+                if channel_id == session.caller_channel_id:
+                    continue  # Caller ownership is handled separately below.
                 try:
                     await self.ari_client.hangup_channel(channel_id)
                 except Exception:
@@ -11509,13 +11694,19 @@ class Engine:
                         external_call_id=getattr(session, "external_call_id", None),
                         finalized=bool(getattr(session, "external_finalized", False)),
                     )
-            elif not transfer_active:
+            elif not (
+                getattr(session, "transfer_active", False)
+                or await self._refresh_fax_handoff(session)
+            ):
                 try:
                     await self.ari_client.hangup_channel(session.caller_channel_id)
                 except Exception:
                     logger.debug("Hangup failed during cleanup", call_id=call_id, channel_id=session.caller_channel_id, exc_info=True)
             else:
                 logger.info("Skipping caller hangup - transferred to dialplan", call_id=call_id, transfer_target=getattr(session, 'transfer_target', 'unknown'))
+
+            if getattr(session, "fax_handoff", False):
+                call_outcome = session.call_outcome = "transferred"
 
             runtime = getattr(self, "media_transport_runtime", None)
             if runtime is not None:
@@ -11621,6 +11812,7 @@ class Engine:
                             # Build execution context
                             from src.tools.context import ToolExecutionContext
                             context = ToolExecutionContext(
+                                expected_session=session,
                                 call_id=call_id,
                                 caller_channel_id=session.caller_channel_id,
                                 bridge_id=session.bridge_id,
@@ -11664,6 +11856,7 @@ class Engine:
                                     # Build execution context
                                     from src.tools.context import ToolExecutionContext
                                     context = ToolExecutionContext(
+                                        expected_session=session,
                                         call_id=call_id,
                                         caller_channel_id=session.caller_channel_id,
                                         bridge_id=session.bridge_id,
@@ -11836,6 +12029,18 @@ class Engine:
                     if channel_id == caller_id:
                         self.conn_to_channel.pop(conn_id, None)
                 self.streaming_playback_manager.cleanup_call(resolved_call_id)
+                # A live channel can return from dialplan with the same ID.
+                # An engine queue without its retired playback consumer would
+                # swallow the new conversation's audio and prevent drain.
+                for attr in (
+                    "_provider_stream_queues", "_provider_stream_formats", "_provider_coalesce_buf",
+                    "_provider_stream_ids", "_provider_segment_start_ts", "_provider_chunk_seq",
+                    "_provider_bytes", "_enqueued_bytes", "_downstream_file_audio_events",
+                ):
+                    getattr(self, attr, {}).pop(resolved_call_id, None)
+                for attr in ("_segment_tts_active", "_runtime_alignment_logged",
+                             "_transport_card_logged", "_downstream_file_streaming_logged"):
+                    getattr(self, attr, set()).discard(resolved_call_id)
                 try:
                     self.audio_capture.close_call(resolved_call_id)
                 except Exception:
@@ -11844,6 +12049,7 @@ class Engine:
                         call_id=resolved_call_id,
                         exc_info=True,
                     )
+                session.cleanup_completed = True
                 _cleanup_in_progress.discard(resolved_call_id)
                 seen_caller_stasis = getattr(self, "_seen_caller_stasis_channels", None)
                 if seen_caller_stasis is not None:
@@ -11856,9 +12062,9 @@ class Engine:
         CallHistoryStore.save() dedupe-by-call_id, so the normal path never double-writes.
         """
         try:
-            from src.core.call_history import CallRecord, get_call_history_store
+            from src.core.call_history import CallRecord, get_call_history_store_async
 
-            store = get_call_history_store()
+            store = await get_call_history_store_async()
             if not store._enabled:
                 return
 
@@ -11880,10 +12086,11 @@ class Engine:
 
     async def _persist_call_history(self, session: CallSession, call_id: str) -> None:
         """Persist call record to history database (Milestone 21)."""
+        history_call_id = getattr(session, "history_call_id", None) or call_id
         try:
-            from src.core.call_history import CallRecord, get_call_history_store
+            from src.core.call_history import CallRecord, get_call_history_store_async
             
-            store = get_call_history_store()
+            store = await get_call_history_store_async()
             if not store._enabled:
                 return
             
@@ -11903,13 +12110,18 @@ class Engine:
             voicemail_unconfirmed = getattr(session, "voicemail_handoff_outcome", None) in {"pending", "indeterminate"}
             # Cleanup's frozen error also feeds post-call tools. A late ARI
             # result may update routing ownership, not rewrite that report.
-            if voicemail_unconfirmed or explicit_outcome == "error":
+            completion_unconfirmed = (getattr(session, "transfer_state", None) == "conversation_completion"
+                                      and getattr(session, "_completion_dispatch_state", {}).get("started")
+                                      and getattr(session, "_completion_dispatch_state", {}).get("outcome") != "accepted")
+            if voicemail_unconfirmed or completion_unconfirmed or explicit_outcome == "error":
                 outcome = "error"
             elif explicit_outcome == "no_input_timeout":
                 outcome = "no_input_timeout"
             elif session.error_message:
                 outcome = "error"
-            elif self._session_was_transferred(session):
+            elif self._session_was_transferred(session) and not (
+                    getattr(session, "transfer_state", None) == "conversation_completion"
+                    and getattr(session, "_completion_dispatch_state", {}).get("outcome") != "accepted"):
                 outcome = "transferred"
             elif not session.conversation_history:
                 outcome = "abandoned"
@@ -11924,7 +12136,7 @@ class Engine:
             barge_in_count = int(getattr(session, 'barge_in_count', 0) or 0)
             
             record = CallRecord(
-                call_id=call_id,
+                call_id=history_call_id,
                 caller_number=session.caller_number,
                 caller_name=session.caller_name,
                 called_number=session.called_number,
@@ -11958,7 +12170,9 @@ class Engine:
                 caller_audio_format=session.caller_audio_format,
                 codec_alignment_ok=session.codec_alignment_ok,
                 barge_in_count=barge_in_count,
-                diagnostics_snapshot=build_call_diagnostics_snapshot(getattr(self, "config", None), session),
+                diagnostics_snapshot={**build_call_diagnostics_snapshot(getattr(self, "config", None), session),
+                    "conversation_completion": dict(session.completion_action), "conversation_id": session.conversation_id,
+                    "caller_channel_id": session.caller_channel_id},
                 external_platform=getattr(session, 'external_platform', None),
                 external_call_id=getattr(session, 'external_call_id', None),
                 external_direction=getattr(session, 'external_direction', None),
@@ -11983,7 +12197,7 @@ class Engine:
                 # attempts can link to the correct Call History row for UI click-through.
                 persisted_record_id = record.id
                 try:
-                    persisted = await store.get_by_call_id(call_id)
+                    persisted = await store.get_by_call_id(history_call_id)
                     if persisted and getattr(persisted, "id", None):
                         persisted_record_id = str(getattr(persisted, "id"))
                 except Exception:
@@ -13893,6 +14107,19 @@ class Engine:
                 return
 
             provider = (getattr(self, "_call_providers", {}) or {}).get(call_id)
+            # Grok may have finished generating while its transfer handoff is
+            # still queued locally. Local VAD/TalkDetect and delayed provider
+            # events must preserve the same tail as Grok's speech-start path.
+            # Cancellation and failure recovery clear the pending action and
+            # use their own explicit output cleanup, so they remain effective.
+            if isinstance(provider, GrokProvider) and await provider.should_preserve_transfer_playback(session):
+                logger.info(
+                    "Preserving buffered Grok transfer handoff during platform barge-in",
+                    call_id=call_id,
+                    source=source,
+                    action_id=session.pending_deferred_transfer.get("id"),
+                )
+                return
             local_provider_notified = False
             local_turn_interrupted = bool(
                 getattr(session, "tts_playing", False)
@@ -15290,7 +15517,20 @@ class Engine:
             if etype in {"HandoffPrepared", "HandoffToolResultSent", "HandoffTranscript", "HandoffAudioComplete"}:
                 return
             if etype == "DeferredTransferArmed":
-                self._arm_deferred_transfer_watchdog(call_id, session, event.get("action_id"))
+                action_id = event.get("action_id")
+                from .core.transfer_handoff import origin_spoke_handoff
+                if (event.get("success") and action_id
+                        and origin_spoke_handoff(event.get("origin") or {}, event.get("message") or "")):
+                    # The parent may have finished before the tool armed the transfer.
+                    # There will be no reply-turn audio completion to start the drain.
+                    if not self._deferred_transfer_commit_in_flight(call_id, action_id):
+                        self._fire_and_forget_for_call(
+                            call_id, self._commit_pending_deferred_transfer_for_call(
+                                call_id, session, expected_action_id=action_id,
+                            ), name=f"deferred-transfer-spoken-{call_id}",
+                        )
+                else:
+                    self._arm_deferred_transfer_watchdog(call_id, session, action_id)
                 return
             if call_id in (getattr(self, "_deferred_transfer_watchdogs", None) or {}):
                 self._note_deferred_transfer_caller_speech(call_id, etype, event)
@@ -15448,6 +15688,8 @@ class Engine:
             # Provider transport died mid-call (e.g. Google Live WebSocket 1008/1011).
             # Avoid dead air by terminating the call promptly (or allow future live-agent routing).
             if etype == "ProviderDisconnected":
+                if session.caller_stasis_ended or self._session_was_transferred(session):
+                    return  # Transfer or cleanup owns caller teardown.
                 provider = event.get("provider") or session.provider_name
                 code = event.get("code")
                 reason = event.get("reason")
@@ -15459,6 +15701,8 @@ class Engine:
                     reason=reason,
                 )
                 await self._stop_connection_audio(session, reason="provider-disconnected")
+                if session.caller_stasis_ended or self._session_was_transferred(session):
+                    return
                 google_disconnect_drain = bool(self._google_long_audio_provider(session))
                 if not google_disconnect_drain:
                     try:
@@ -15466,6 +15710,9 @@ class Engine:
                         await self._save_session(session)
                     except Exception:
                         logger.debug("Failed to mark provider_session_active=false", call_id=call_id, exc_info=True)
+
+                if session.caller_stasis_ended or self._session_was_transferred(session):
+                    return  # Persistence may have yielded to a transfer owner.
 
                 if google_disconnect_drain:
                     # Do not block the provider's serial event dispatcher during
@@ -15504,6 +15751,8 @@ class Engine:
                     logger.debug("Provider-disconnect fallback playback failed", call_id=call_id, exc_info=True)
 
                 # Hang up immediately to avoid long dead-air stretches.
+                if session.caller_stasis_ended or self._session_was_transferred(session):
+                    return
                 try:
                     await self.ari_client.hangup_channel(session.caller_channel_id)
                 except Exception:
@@ -16322,6 +16571,11 @@ class Engine:
                     try:
                         session = await self.session_store.get_by_call_id(call_id)
                         if session and isinstance(getattr(session, "pending_deferred_transfer", None), dict):
+                            parent_id = session.pending_deferred_transfer.get("_tool_response_id")
+                            if parent_id and event.get("audio_response_id") == parent_id:
+                                # Grok still owes this tool its result. Only its post-result
+                                # decision can use parent speech to start the transfer.
+                                return
                             if self._handoff_owns_pending(call_id, session):
                                 return
                             # Provider callbacks such as Deepgram's receive loop
@@ -16400,6 +16654,7 @@ class Engine:
                 # follows up with an assistant turn), play a minimal server-side goodbye prompt so the
                 # call doesn't end abruptly.
                 played_farewell_fallback = False
+                fallback_drain_confirmed = False
                 # IMPORTANT: Do not play a canned farewell by default. This can clash with provider
                 # voices (e.g., Google Live / OpenAI Realtime) and can cut off in-flight streaming.
                 # If you want a fallback prompt, opt-in via tools.hangup_call.fallback_media_uri.
@@ -16414,18 +16669,21 @@ class Engine:
                                 media_uri = hangup_cfg.get("fallback_media_uri") or hangup_cfg.get("farewell_fallback_media_uri")
                             media_uri = (media_uri or "").strip()
                             if media_uri:
-                                pb = await self.ari_client.play_media(session.caller_channel_id, media_uri)
-                                playback_id = pb.get("id") if isinstance(pb, dict) else None
-                                if playback_id:
-                                    waiter = asyncio.get_running_loop().create_future()
-                                    self._ari_playback_waiters[playback_id] = waiter
-                                    try:
-                                        await asyncio.wait_for(waiter, timeout=8.0)
-                                    except asyncio.TimeoutError:
-                                        pass
-                                    finally:
-                                        self._ari_playback_waiters.pop(playback_id, None)
-                                    played_farewell_fallback = True
+                                playback_id = f"completion-fallback:{uuid.uuid4().hex}"
+                                waiter = asyncio.get_running_loop().create_future()
+                                self._ari_playback_waiters[playback_id] = waiter
+                                try:
+                                    played_farewell_fallback = await self.ari_client.play_media_on_channel_with_id(
+                                        session.caller_channel_id, media_uri, playback_id)
+                                    if played_farewell_fallback:
+                                        playback_result = await asyncio.wait_for(waiter, timeout=8.0)
+                                        fallback_drain_confirmed = str((playback_result or {}).get("state") or "").lower() == "done"
+                                except asyncio.TimeoutError:
+                                    pass
+                                finally:
+                                    self._ari_playback_waiters.pop(playback_id, None)
+                                    if not waiter.done():
+                                        waiter.cancel()
                     except Exception:
                         logger.debug("Farewell fallback playback failed", call_id=call_id, exc_info=True)
 
@@ -16434,6 +16692,8 @@ class Engine:
                     reason=f"hangup_ready:{reason}",
                     call_outcome="agent_hangup",
                     audio_already_drained=played_farewell_fallback,
+                    audio_drain_confirmed=fallback_drain_confirmed if played_farewell_fallback else bool(had_audio),
+                    expected_session=session,
                 )
             
             elif etype == "function_call":
@@ -16596,28 +16856,8 @@ class Engine:
                                     call_id=call_id,
                                     timeout_sec=farewell_timeout,
                                 )
-                                # Fallback: if no audio is ever emitted (tool-only response / silent TTS),
-                                # force a hangup after the configured timeout.
-                                async def _hangup_fallback() -> None:
-                                    try:
-                                        await asyncio.sleep(max(0.5, float(farewell_timeout)))
-                                        current = await self.session_store.get_by_call_id(call_id)
-                                        if current and getattr(current, "cleanup_after_tts", False):
-                                            logger.warning(
-                                                "Farewell timeout reached; forcing hangup",
-                                                call_id=call_id,
-                                                timeout_sec=farewell_timeout,
-                                            )
-                                            await self._terminate_call_after_audio(
-                                                call_id,
-                                                reason="local_farewell_timeout",
-                                            )
-                                    except asyncio.CancelledError:
-                                        return
-                                    except Exception:
-                                        logger.debug("Farewell fallback task failed", call_id=call_id, exc_info=True)
-
-                                asyncio.create_task(_hangup_fallback())
+                                # _execute_provider_tool owns the one tracked,
+                                # conversation-bound silent-farewell fallback.
                                 break
                             else:
                                 asterisk_farewell_task = self._fire_and_forget_for_call(
@@ -17045,8 +17285,10 @@ class Engine:
         reason: str,
         call_outcome: Optional[str] = None,
         audio_already_drained: bool = False,
+        audio_drain_confirmed: Optional[bool] = None,
         drain_timeout_sec: float = 30.0,
         drain_timeout_cap_sec: Optional[float] = None,
+        expected_session: Optional[CallSession] = None,
     ) -> bool:
         """Idempotently drain caller-facing audio and hang up the caller leg.
 
@@ -17069,7 +17311,8 @@ class Engine:
                 return False
 
             session = await self.session_store.get_by_call_id(call_id)
-            if not session or session.cleanup_in_progress or session.cleanup_completed:
+            if (not session or (expected_session is not None and session is not expected_session)
+                    or session.cleanup_in_progress or session.cleanup_completed):
                 return False
             if (self._session_was_transferred(session)
                     or self._session_has_pending_attended_transfer(session)
@@ -17089,19 +17332,20 @@ class Engine:
                 if fallback and fallback is not current_task and not fallback.done():
                     fallback.cancel()
 
-                drained = True
+                drained = audio_drain_confirmed is not False
                 if not audio_already_drained:
                     google_provider = self._google_long_audio_provider(session)
                     if google_provider:
                         drain_timeout_sec = max(drain_timeout_sec, google_provider.config.long_audio_backlog_sec + 30.0)
                     if drain_timeout_cap_sec is not None:
                         drain_timeout_sec = min(drain_timeout_sec, max(0.0, drain_timeout_cap_sec))
-                    drained = await self._wait_for_call_audio_drain(
+                    drain_observed = await self._wait_for_call_audio_drain(
                         call_id,
                         timeout_sec=drain_timeout_sec,
                         quiet_sec=self._terminal_transport_quiet_sec(),
                         reason=reason,
                     )
+                    drained = drained and drain_observed
 
                 # A transfer may have taken ownership and recovered while this
                 # older hangup was draining. Its pending action can already be gone.
@@ -17159,6 +17403,10 @@ class Engine:
                             started.discard(call_id)
                     completed = finalized
                     return finalized
+                if call_outcome == "agent_hangup" and not getattr(session, "is_outbound", False) and not getattr(session, "external_platform", None):
+                    if await self._complete_conversation_handoff(session, audio_drained=drained):
+                        completed = True
+                        return True
                 # DELETE is idempotent; ARIClient treats already-gone (404) as
                 # success. Bound attempts and revalidate ownership before each one.
                 for attempt in range(3):
@@ -17194,6 +17442,9 @@ class Engine:
                         return True
                     logger.warning("Terminal ARI hangup not accepted", call_id=call_id,
                                    reason=reason, attempt=attempt + 1)
+                from src.core.session_store import SessionStore
+                if isinstance(self.session_store, SessionStore):
+                    await self.session_store.release_failed_completion(owner_session)
                 return False
             finally:
                 if not completed and locks.get(call_id) is lock:
@@ -17212,6 +17463,184 @@ class Engine:
                             except Exception:
                                 logger.warning("Failed to release native terminal protection", call_id=call_id)
 
+    async def _play_pipeline_completion_farewell(self, call_id, pipeline, farewell) -> bool:
+        """Only the PBX PlaybackFinished event confirms delivery, not a local timer."""
+        if not farewell:
+            return False
+        playback_id = f"pipeline-farewell:{uuid.uuid4().hex}"
+        waiter = asyncio.get_running_loop().create_future()
+        waiters = getattr(self, "_ari_playback_waiters", None)
+        if waiters is None:
+            waiters = self._ari_playback_waiters = {}
+        managed = getattr(self, "_managed_playback_waiters", None)
+        if managed is None:
+            managed = self._managed_playback_waiters = set()
+        waiters[playback_id] = waiter
+        managed.add(playback_id)
+        try:
+            audio = bytearray()
+            async for chunk in pipeline.tts_adapter.synthesize(call_id, farewell, pipeline.tts_options):
+                audio.extend(chunk)
+            if not audio:
+                return False
+            audio = self._pipeline_audio_for_file_playback(pipeline.tts_options, bytes(audio))
+            pid = await self.playback_manager.play_audio(call_id, audio, "pipeline-farewell", playback_id=playback_id)
+            if not pid:
+                return False
+            result = await asyncio.wait_for(asyncio.shield(waiter), timeout=len(audio) / 8000.0 + 3.0)
+            return result.get("state") == "done"
+        except asyncio.TimeoutError:
+            logger.warning("Pipeline farewell playback confirmation timed out", call_id=call_id)
+            return False
+        except Exception:
+            logger.warning("Pipeline farewell could not be confirmed", call_id=call_id, exc_info=True)
+            return False
+        finally:
+            waiters.pop(playback_id, None)
+            managed.discard(playback_id)
+            if not waiter.done():
+                waiter.cancel()
+
+    async def _complete_conversation_handoff(self, session: CallSession, *, audio_drained: bool) -> bool:
+        """True means another lifecycle owner holds the caller; never follow with DELETE."""
+        from src.tools.telephony.dialplan_handoff import continue_to_dialplan
+        from src.tools.telephony.unified_transfer import UnifiedTransferTool
+        from src.tools.context import ToolExecutionContext
+        from src.core.handoff_journal import HandoffJournal
+        config = self._tool_config_for_session(session)
+        action = session.completion_action
+        if not action:
+            return False  # Only an accepted hangup tool can arm a completion destination.
+        action["audio_drained"] = audio_drained
+        if action.get("next_step", "hangup") == "hangup":
+            if action.get("result") == "pending":
+                action["result"] = "hangup"
+            return False
+        if action.get("result") == "rejected":
+            return False  # Later hangup retries must not replay a rejected redirect.
+        route = action["route"]
+        action_id = action.setdefault("id", str(uuid.uuid4()))
+        dialplan_context = UnifiedTransferTool._resolve_dialplan_context(route["type"], route, config["tools"]["transfer"])
+        action.update(channel_id=session.caller_channel_id, conversation_id=session.conversation_id,
+                      context=dialplan_context, extension=str(route["target"]).strip(), priority=route.get("priority", 1))
+        journal = HandoffJournal()
+        context = ToolExecutionContext(expected_session=session, call_id=session.call_id, caller_channel_id=session.caller_channel_id,
+            session_store=self.session_store, ari_client=self.ari_client, config=config)
+        async def record_dispatch():
+            action["result"] = "dispatching"
+            await journal.write(action_id, action)
+        dispatch_state = {"settled": asyncio.Event()}
+        session._completion_dispatch_state = dispatch_state
+        try:
+            result = await asyncio.wait_for(continue_to_dialplan(
+                context=context, target=action["extension"], description=action["next_step"],
+                transfer_type=route["type"], dialplan_context=dialplan_context, priority=action["priority"],
+                transfer_state="conversation_completion", require_valid_target=True,
+                before_dispatch=record_dispatch, expected_session=session, dispatch_state=dispatch_state,
+                expected_completion_action=action,
+            ), timeout=10.0)
+        except asyncio.CancelledError:
+            action["result"] = "indeterminate" if dispatch_state.get("started") else "cancelled_before_dispatch"
+            dispatch_state["settled"].set()
+            try:
+                await journal.write(action_id, action)
+            except Exception:
+                logger.warning("Completion cancellation journal unavailable", call_id=session.call_id, exc_info=True)
+            raise
+        except Exception:
+            result = {"status": "failed", "handoff_indeterminate": bool(dispatch_state.get("started"))}
+        current = await self.session_store.get_by_call_id(session.call_id)
+        if result.get("status") == "success":
+            action["result"] = "accepted"
+            if current is session and not session.cleanup_in_progress:
+                session.call_outcome = "transferred"
+                session.transfer_destination = action["next_step"]
+        elif result.get("handoff_rejected"):
+            action["result"] = "rejected"
+        elif result.get("handoff_indeterminate"):
+            action["result"] = "indeterminate"
+        elif result.get("ownership_lost") or current is not session or session.cleanup_in_progress:
+            action["result"] = "superseded"
+        else:
+            action["result"] = "rejected"
+            session.call_outcome = "agent_hangup"
+            session.transfer_destination = None
+        try:
+            await journal.write(action_id, action)
+        except Exception:
+            logger.warning("Could not update completion handoff journal", call_id=session.call_id, exc_info=True)
+        logger.info("Conversation completion action", call_id=session.call_id, next_step=action["next_step"], result=action["result"])
+        if action["result"] in {"accepted", "indeterminate"}:
+            if current is session and not session.cleanup_in_progress:
+                self._fire_and_forget_for_call(session.call_id, self._reconcile_completion_handoff(session),
+                                              name=f"completion-reconcile-{session.call_id}")
+            return True
+        return (action["result"] == "superseded" or result.get("ownership_lost", False)
+                or current is not session or session.cleanup_in_progress)
+
+    async def _reconcile_completion_handoff(self, session: CallSession) -> None:
+        """Observe without replaying the redirect or deleting an uncertain caller."""
+        from src.core.handoff_journal import HandoffJournal
+        action = session.completion_action
+        for _ in range(3):
+            await asyncio.sleep(0.5)
+            if await self.session_store.get_by_call_id(session.call_id) is not session or session.cleanup_in_progress:
+                return
+            try:
+                channel = await asyncio.wait_for(self.ari_client.send_command(
+                    "GET", f"channels/{session.caller_channel_id}", tolerate_statuses=[404]), timeout=0.5)
+            except Exception:
+                continue
+            if not isinstance(channel, dict):
+                continue
+            if channel.get("status") == 404 or (channel.get("id") == session.caller_channel_id
+                    and str((channel.get("dialplan") or {}).get("app_name") or "").lower() not in {"", "stasis"}):
+                action["result"] = "confirmed_gone" if channel.get("status") == 404 else "confirmed_by_lookup"
+                try:
+                    await HandoffJournal().write(action["id"], action)
+                except Exception:
+                    logger.warning("Completion confirmation journal unavailable", call_id=session.call_id, exc_info=True)
+                if await self.session_store.get_by_call_id(session.call_id) is session:
+                    await self._cleanup_call(session.call_id, expected_session=session)
+                return
+        logger.warning("Completion handoff needs PBX inspection; no redirect retry or caller hangup", call_id=session.call_id)
+
+    async def _completion_recovery_loop(self) -> None:
+        while True:
+            try:
+                await self._recover_completion_handoffs()
+            except Exception:
+                logger.warning("Completion recovery scan failed", exc_info=True)
+            await asyncio.sleep(30.0)
+
+    async def _recover_completion_handoffs(self) -> None:
+        """Bounded observations retried after ARI connectivity returns; never replay."""
+        from src.core.handoff_journal import HandoffJournal
+        journal = HandoffJournal()
+        try:
+            pending = await journal.pending()
+        except Exception:
+            logger.warning("Completion handoff recovery unavailable", exc_info=True)
+            return
+        for action_id, action in pending:
+            try:
+                active = await self.session_store.get_by_call_id(action.get("channel_id"))
+                if active and action.get("conversation_id") == active.conversation_id:
+                    continue  # The live conversation owns its definitive journal write.
+                channel = await asyncio.wait_for(self.ari_client.send_command(
+                    "GET", f"channels/{action['channel_id']}", tolerate_statuses=[404]), timeout=1.0)
+                if isinstance(channel, dict) and channel.get("status") == 404:
+                    action["result"] = "gone_after_restart"
+                elif (isinstance(channel, dict) and channel.get("id") == action.get("channel_id")
+                      and str((channel.get("dialplan") or {}).get("app_name") or "").lower() not in {"", "stasis"}):
+                    action["result"] = "outside_stasis_after_restart"
+                else:
+                    logger.warning("Unresolved completion handoff after restart; inspect PBX", call_id=action.get("channel_id"))
+                    continue
+                await journal.observe(action_id, action)
+            except Exception:
+                logger.warning("Completion handoff observation unavailable; retrying later", call_id=action.get("channel_id"))
+
     def _schedule_terminal_fallback(
         self,
         call_id: str,
@@ -17220,6 +17649,7 @@ class Engine:
         timeout_sec: float = 15.0,
         call_outcome: Optional[str] = None,
         clear_local_farewell_pending: bool = False,
+        expected_session: Optional[CallSession] = None,
     ) -> None:
         """Bound a provider/tool terminal flow that never emits audio completion."""
         tasks = getattr(self, "_terminal_fallback_tasks", None)
@@ -17234,7 +17664,8 @@ class Engine:
             try:
                 await asyncio.sleep(max(1.0, float(timeout_sec)))
                 session = await self.session_store.get_by_call_id(call_id)
-                if session and bool(getattr(session, "cleanup_after_tts", False)):
+                if (session and (expected_session is None or session is expected_session)
+                        and bool(getattr(session, "cleanup_after_tts", False))):
                     logger.warning(
                         "Terminal audio completion timeout reached",
                         call_id=call_id,
@@ -17247,6 +17678,8 @@ class Engine:
                         call_id,
                         reason=f"{reason}:fallback_timeout",
                         call_outcome=call_outcome,
+                        audio_drain_confirmed=False,
+                        expected_session=session,
                     )
             except asyncio.CancelledError:
                 return
@@ -17377,13 +17810,18 @@ class Engine:
                 )
 
     async def _hangup_for_no_input(self, call_id: str) -> None:
-        """Record the terminal reason, then use normal ARI/Stasis cleanup."""
+        """Commit the captured inactivity policy once after announcement drain."""
         session = await self.session_store.get_by_call_id(call_id)
-        if not session:
+        if not session or session.cleanup_in_progress:
             return
         if self._session_was_transferred(session) or self._session_has_pending_attended_transfer(session):
             logger.info("No-input hangup skipped during transfer", call_id=call_id)
             return
+        if await self._no_input_should_pause(call_id):
+            return
+        if session.no_input_state.get("terminal_action_started"):
+            return
+        session.no_input_state["terminal_action_started"] = True
         session.call_outcome = "no_input_timeout"
         session.no_input_state.update(
             {
@@ -17392,6 +17830,11 @@ class Engine:
             }
         )
         await self._save_session(session)
+        if (not session.is_outbound and not session.external_platform
+                and session.no_input_policy.get("timeout_action") == "transfer"):
+            transferred = await self._transfer_for_no_input(session)
+            if transferred:
+                return
         logger.info(
             "Hanging up inactive caller",
             call_id=call_id,
@@ -17406,6 +17849,104 @@ class Engine:
             # _speak_no_input_announcement already completed the transport drain.
             audio_already_drained=True,
         )
+
+    async def _transfer_for_no_input(self, session: CallSession) -> bool:
+        """Reuse guarded blind handoff without exposing or invoking an LLM tool."""
+        from .core.no_input_fallback import fallback_destination
+        from .tools.context import ToolExecutionContext
+        from .tools.telephony.unified_transfer import UnifiedTransferTool
+
+        key = session.no_input_policy.get("fallback_destination", "")
+        state = session.no_input_state
+        state.update({"timeout_action": "transfer", "fallback_destination": key, "action_result": "pending"})
+        config = self._tool_config_for_session(session)
+        try:
+            destination = fallback_destination(config, key)
+        except (ValueError, TypeError, AttributeError):
+            state["action_result"] = "unavailable"
+            return False
+        current = await self.session_store.get_by_call_id(session.call_id)
+        if current is not session or session.cleanup_in_progress or self._session_was_transferred(session):
+            return True  # Another lifecycle owner won; never follow with hangup.
+        tool = UnifiedTransferTool()
+        context = ToolExecutionContext(
+            expected_session=session,
+            call_id=session.call_id, caller_channel_id=session.caller_channel_id,
+            session_store=self.session_store, ari_client=self.ari_client, config=config,
+        )
+        transfer_config = (config.get("tools") or {}).get("transfer") or {}
+        state["handoff_context"] = tool._resolve_dialplan_context(destination["type"], destination, transfer_config)
+        state["handoff_extension"] = str(destination["target"])
+        try:
+            result = await asyncio.wait_for(tool._continue_to_dialplan(
+                context=context,
+                target=str(destination["target"]),
+                description=str(destination.get("description") or key),
+                transfer_type=destination["type"],
+                dialplan_context=state["handoff_context"],
+                transfer_state="no_input_fallback",
+                expected_session=session,
+                claim_ownership=lambda changes: self.session_store.claim_no_input_transfer(session, changes),
+                release_ownership=lambda previous: self.session_store.restore_no_input_transfer(session, previous),
+            ), timeout=10.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            result = {"status": "failed", "handoff_indeterminate": bool(getattr(session, "transfer_active", False))}
+        current = await self.session_store.get_by_call_id(session.call_id)
+        if current is not session or session.cleanup_in_progress:
+            return True  # Never act on a replacement or a cleanup-owned caller.
+        if result.get("status") == "success":
+            state["action_result"] = "handed_off"
+            if not session.cleanup_in_progress:
+                session.call_outcome = "transferred"
+            return True
+        if result.get("ownership_lost"):
+            state["action_result"] = "superseded"
+            return True
+        if result.get("handoff_indeterminate"):
+            state["action_result"] = "indeterminate"
+            session.call_outcome = "error"
+            logger.warning("Inactivity handoff indeterminate; retaining caller ownership guard", call_id=session.call_id)
+            self._fire_and_forget_for_call(
+                session.call_id, self._reconcile_no_input_handoff(session), name=f"no-input-reconcile-{session.call_id}",
+            )
+            return True
+        state["action_result"] = "rejected"
+        return False
+
+    async def _reconcile_no_input_handoff(self, session: CallSession) -> None:
+        """Observe an uncertain request without replaying it or deleting the caller."""
+        for _ in range(3):
+            await asyncio.sleep(0.5)
+            if await self.session_store.get_by_call_id(session.call_id) is not session or session.cleanup_in_progress:
+                return
+            try:
+                channel = await asyncio.wait_for(self.ari_client.send_command(
+                    "GET", f"channels/{session.caller_channel_id}", tolerate_statuses=[404],
+                ), timeout=0.5)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                continue
+            if await self.session_store.get_by_call_id(session.call_id) is not session or session.cleanup_in_progress:
+                return
+            if not isinstance(channel, dict):
+                continue
+            if channel.get("status") == 404:
+                await self._cleanup_call(session.call_id, expected_session=session)
+                return
+            dp = channel.get("dialplan") or {}
+            state = session.no_input_state
+            if (channel.get("id") == session.caller_channel_id
+                    and dp.get("context") == state.get("handoff_context")
+                    and dp.get("exten") == state.get("handoff_extension")
+                    and str(dp.get("app_name") or "").lower() not in {"", "stasis"}):
+                state["action_result"] = "confirmed_by_lookup"
+                session.call_outcome = "transferred"
+                await self._cleanup_call(session.call_id, expected_session=session)
+                return
+        logger.warning("Inactivity handoff unresolved; manual PBX inspection required", call_id=session.call_id)
 
     def _as_to_pcm16_16k(self, audio_bytes: bytes) -> bytes:
         """Convert AudioSocket inbound bytes to PCM16 @ 16 kHz for pipeline STT.
@@ -17514,6 +18055,25 @@ class Engine:
                 stage=stage,
             )
         return allowed
+
+    async def _pipeline_greeting_chunks(self, call_id, pipeline, greeting):
+        """Bound stalled greeting synthesis and close its generator on cancellation."""
+        timeout = max(0.01, float(getattr(
+            self, "_connection_audio_handoff_timeout_seconds", CONNECTION_AUDIO_HANDOFF_TIMEOUT_SECONDS
+        )))
+        iterator = pipeline.tts_adapter.synthesize(call_id, greeting, pipeline.tts_options).__aiter__()
+        try:
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(iterator.__anext__(), timeout=timeout)
+                except StopAsyncIteration:
+                    return
+                if chunk:
+                    yield chunk
+        finally:
+            close = getattr(iterator, "aclose", None)
+            if close:
+                await close()
 
     async def _pipeline_runner(self, call_id: str) -> None:
         """Minimal adapter-driven loop: STT -> LLM -> TTS -> file playback.
@@ -17652,9 +18212,8 @@ class Engine:
             from src.tools.runtime_guidance import build_in_call_tool_runtime_guidance
             runtime_guidance = build_in_call_tool_runtime_guidance(
                 self._tool_config_for_session(session),
-                ["microsoft_calendar"]
-                if "microsoft_calendar" in (llm_options.get("tools") or [])
-                else [],
+                llm_options.get("tools") or [],
+                completion_eligible=not session.is_outbound and not session.external_platform,
             )
             if runtime_guidance:
                 llm_options = dict(llm_options)
@@ -17834,8 +18393,13 @@ class Engine:
             self._schedule_connection_audio_handoff_timeout(session)
             
             if greeting:
+                greeting_failed = False
                 max_attempts = 2
                 for attempt in range(1, max_attempts + 1):
+                    greeting_stream_id = None
+                    greeting_queue = None
+                    greeting_complete = False
+                    greeting_iterator = None
                     try:
                         # Resolve effective downstream mode: TTS adapter can override global setting.
                         # getattr fallback keeps this generic — works for any adapter, not just Azure.
@@ -17860,36 +18424,37 @@ class Engine:
 
                         if use_streaming_playback:
                             q: asyncio.Queue = asyncio.Queue(maxsize=256)
-                            stream_id = await self.streaming_playback_manager.start_streaming_playback(
-                                call_id,
-                                q,
-                                playback_type="pipeline-tts-greeting",
-                                source_encoding=tts_encoding,
-                                source_sample_rate=tts_rate,
-                            )
-                            if not stream_id:
-                                raise RuntimeError("start_streaming_playback returned no stream_id")
+                            stream_id = None
                             any_audio = False
-                            async for chunk in pipeline.tts_adapter.synthesize(call_id, greeting, pipeline.tts_options):
+                            greeting_iterator = self._pipeline_greeting_chunks(call_id, pipeline, greeting)
+                            async for chunk in greeting_iterator:
                                 if not chunk:
                                     continue
                                 if not any_audio:
+                                    if not self._pipeline_output_allowed(call_id, session, stage="greeting-first-audio"):
+                                        raise _PipelinePlaybackInterrupted("Call ended before greeting audio")
+                                    # No media/Announcer ownership until synthesis
+                                    # actually produced caller-facing bytes.
+                                    q.put_nowait(chunk)
+                                    greeting_stream_id, greeting_queue = "starting", q
+                                    stream_id = await self.streaming_playback_manager.start_streaming_playback(
+                                        call_id, q, playback_type="pipeline-tts-greeting",
+                                        source_encoding=tts_encoding, source_sample_rate=tts_rate,
+                                    )
+                                    if not stream_id:
+                                        raise RuntimeError("start_streaming_playback returned no stream_id")
+                                    greeting_stream_id = stream_id
                                     await self._stop_connection_audio(
                                         session, reason="first-pipeline-greeting-audio"
                                     )
+                                    any_audio = True
+                                    continue
                                 any_audio = True
-                                await q.put(chunk)
-                            try:
-                                q.put_nowait(None)
-                            except asyncio.QueueFull:
-                                asyncio.create_task(q.put(None))
+                                await self._put_pipeline_stream_chunk(call_id, stream_id, q, chunk)
                             if not any_audio:
-                                logger.warning(
-                                    "Pipeline greeting produced no audio",
-                                    call_id=call_id,
-                                    attempt=attempt,
-                                )
+                                raise RuntimeError("Pipeline greeting produced no audio")
                             else:
+                                await self._put_pipeline_stream_chunk(call_id, stream_id, q, None)
                                 # AAVA-85: Persist greeting to session history so it appears in email summary
                                 try:
                                     session.conversation_history.append(_ts_msg("assistant", greeting))
@@ -17899,15 +18464,12 @@ class Engine:
                                     logger.warning("Failed to persist greeting history", call_id=call_id, error=str(e))
                         else:
                             tts_bytes = bytearray()
-                            async for chunk in pipeline.tts_adapter.synthesize(call_id, greeting, pipeline.tts_options):
+                            greeting_iterator = self._pipeline_greeting_chunks(call_id, pipeline, greeting)
+                            async for chunk in greeting_iterator:
                                 if chunk:
                                     tts_bytes.extend(chunk)
                             if not tts_bytes:
-                                logger.warning(
-                                    "Pipeline greeting produced no audio",
-                                    call_id=call_id,
-                                    attempt=attempt,
-                                )
+                                raise RuntimeError("Pipeline greeting produced no audio")
                             else:
                                 await self._stop_connection_audio(
                                     session, reason="pipeline-greeting-file-ready"
@@ -17922,6 +18484,10 @@ class Engine:
                                 except Exception as e:
                                     logger.warning("Failed to persist greeting history", call_id=call_id, error=str(e))
 
+                        greeting_complete = True
+                        break
+                    except _PipelinePlaybackInterrupted:
+                        # Caller barge-in is a valid transition to listening.
                         break
                     except RuntimeError as exc:
                         error_text = str(exc).lower()
@@ -17949,6 +18515,7 @@ class Engine:
                             error=str(exc),
                             exc_info=True,
                         )
+                        greeting_failed = True
                         break
                     except Exception:
                         logger.error(
@@ -17957,7 +18524,33 @@ class Engine:
                             attempt=attempt,
                             exc_info=True,
                         )
+                        greeting_failed = True
                         break
+                    finally:
+                        if greeting_iterator is not None:
+                            await greeting_iterator.aclose()
+                        if greeting_stream_id and not greeting_complete:
+                            # Never orphan an EOF put on a full/abandoned queue.
+                            if greeting_queue.full():
+                                greeting_queue.get_nowait()
+                            greeting_queue.put_nowait(None)
+                            try:
+                                await self.streaming_playback_manager.stop_streaming_playback(call_id)
+                            except Exception:
+                                logger.warning("Failed aborting pipeline greeting playback", call_id=call_id, exc_info=True)
+
+                if greeting_failed:
+                    if not self._pipeline_output_allowed(call_id, session, stage="greeting-failure"):
+                        return
+                    # The adapters opened successfully. With leave_open the call
+                    # can still handle speech, unless the external dialer owns it.
+                    if (
+                        self.config.on_provider_failure != "leave_open"
+                        or session.external_platform == "vicidial"
+                    ):
+                        await self._handle_provider_start_failure(session)
+                        return
+                    logger.warning("Continuing pipeline without greeting", call_id=call_id)
 
             # No greeting (or a TTS failure that produced no frames) must not
             # leave an indefinite tone playing after the pipeline is ready.
@@ -18036,6 +18629,15 @@ class Engine:
                     pass
 
             if not use_streaming:
+                utterance_buffering = bool(stt_options.get(
+                    "utterance_buffering",
+                    getattr(pipeline.stt_adapter, "requires_utterance_buffer", False) and not chunk_ms_explicit,
+                ))
+                if utterance_buffering:
+                    logger.info("Buffered STT utterance segmentation enabled", call_id=call_id,
+                                component=getattr(pipeline.stt_adapter, "component_key", "unknown"),
+                                energy_threshold=stt_options.get("segment_energy_threshold", 600),
+                                silence_ms=stt_options.get("segment_silence_ms", 600), max_utterance_ms=15000)
 
                 async def process_audio(audio_chunk: bytes) -> None:
                     transcript = ""
@@ -18075,14 +18677,23 @@ class Engine:
 
                 async def stt_worker() -> None:
                     local_buf = bytearray()
+                    utterances = _PipelineUtteranceBuffer(stt_options) if utterance_buffering else None
                     try:
                         while True:
                             frame = await buffer_queue.get()
                             if frame is None:
+                                if utterances:
+                                    final = utterances.flush()
+                                    if final:
+                                        await process_audio(final)
                                 if local_buf:
                                     await process_audio(bytes(local_buf))
                                 await transcript_queue.put(None)
                                 break
+                            if utterances:
+                                for utterance in utterances.feed(frame):
+                                    await process_audio(utterance)
+                                continue
                             local_buf.extend(frame)
                             if len(local_buf) < commit_bytes:
                                 continue
@@ -18957,6 +19568,7 @@ class Engine:
                         
                         # Create execution context
                         tool_ctx = ToolExecutionContext(
+                            expected_session=session,
                             call_id=call_id,
                             caller_channel_id=getattr(session, "caller_channel_id", None) or call_id,
                             bridge_id=getattr(session, "bridge_id", None),
@@ -19021,6 +19633,7 @@ class Engine:
                                     tool_result_recorded = True
                                     try:
                                         await record_in_call_tool_result(
+                                            expected_session=session,
                                             session_store=self.session_store,
                                             call_id=call_id,
                                             tool_call_id=function_call_id,
@@ -19069,6 +19682,8 @@ class Engine:
 
                                     # Handle Hangup (AAVA-85 Fix)
                                     if result.get("will_hangup"):
+                                        farewell_drained = False
+                                        duration_sec = 0.0
                                         farewell = result.get("message")
                                         if farewell:
                                             # Add farewell to conversation history for email
@@ -19077,33 +19692,14 @@ class Engine:
                                             await self.session_store.upsert_call(session)
                                             logger.info("Farewell added to conversation history", call_id=call_id)
                                             
-                                            # Speak farewell
-                                            try:
-                                                # Re-use TTS synthesis for farewell
-                                                fw_bytes = bytearray()
-                                                async for chunk in pipeline.tts_adapter.synthesize(call_id, farewell, pipeline.tts_options):
-                                                    fw_bytes.extend(chunk)
-                                                if fw_bytes:
-                                                    fw_bytes = self._pipeline_audio_for_file_playback(pipeline.tts_options, bytes(fw_bytes))
-                                                    pid = await self.playback_manager.play_audio(call_id, fw_bytes, "pipeline-farewell")
-                                                    # Calculate actual duration: mulaw 8kHz = 8000 bytes/sec
-                                                    duration_sec = len(fw_bytes) / 8000.0
-                                                    # Wait for farewell (interruptible by barge-in) + small buffer
-                                                    if pid:
-                                                        await self.playback_manager.wait_for_playback_end(
-                                                            call_id,
-                                                            pid,
-                                                            timeout_sec=(duration_sec + 3.0),
-                                                        )
-                                                
-                                                logger.info("Farewell playback completed", duration_sec=duration_sec, call_id=call_id)
-                                            except Exception as e:
-                                                logger.error("Farewell TTS failed", error=str(e))
+                                            farewell_drained = await self._play_pipeline_completion_farewell(call_id, pipeline, farewell)
                                         
                                         await self._terminate_call_after_audio(
                                             call_id,
                                             reason="pipeline_hangup_call",
                                             call_outcome="agent_hangup",
+                                            expected_session=session,
+                                            audio_drain_confirmed=farewell_drained,
                                             audio_already_drained=True,
                                         )
                                         return
@@ -19251,6 +19847,7 @@ class Engine:
                                                             )
                                                             try:
                                                                 await record_in_call_tool_result(
+                                                                    expected_session=session,
                                                                     session_store=self.session_store,
                                                                     call_id=call_id,
                                                                     tool_call_id=next_function_call_id,
@@ -19307,6 +19904,7 @@ class Engine:
                                                                         await next_task
                                                                 try:
                                                                     await record_in_call_tool_result(
+                                                                        expected_session=session,
                                                                         session_store=self.session_store,
                                                                         call_id=call_id,
                                                                         tool_call_id=next_function_call_id,
@@ -19328,6 +19926,7 @@ class Engine:
                                                             except Exception as next_error:
                                                                 try:
                                                                     await record_in_call_tool_result(
+                                                                        expected_session=session,
                                                                         session_store=self.session_store,
                                                                         call_id=call_id,
                                                                         tool_call_id=next_function_call_id,
@@ -19355,6 +19954,7 @@ class Engine:
                                                                 raise
                                                             try:
                                                                 await record_in_call_tool_result(
+                                                                    expected_session=session,
                                                                     session_store=self.session_store,
                                                                     call_id=call_id,
                                                                     tool_call_id=next_function_call_id,
@@ -19398,32 +19998,26 @@ class Engine:
                                                                 )
                                                                 return
                                                             if next_result.get("will_hangup"):
+                                                                farewell_drained = False
+                                                                duration_sec = 0.0
                                                                 farewell = next_result.get("message", "Goodbye!")
                                                                 conversation_history.append(_ts_msg("assistant", farewell))
                                                                 session.conversation_history = list(conversation_history)
                                                                 await self.session_store.upsert_call(session)
-                                                                fw_bytes = bytearray()
-                                                                async for chunk in pipeline.tts_adapter.synthesize(call_id, farewell, pipeline.tts_options):
-                                                                    fw_bytes.extend(chunk)
-                                                                if fw_bytes:
-                                                                    fw_bytes = self._pipeline_audio_for_file_playback(pipeline.tts_options, bytes(fw_bytes))
-                                                                    fw_pid = await self.playback_manager.play_audio(call_id, fw_bytes, "pipeline-farewell")
-                                                                    if fw_pid:
-                                                                        await self.playback_manager.wait_for_playback_end(
-                                                                            call_id,
-                                                                            fw_pid,
-                                                                            timeout_sec=(len(fw_bytes) / 8000.0 + 3.0),
-                                                                        )
+                                                                farewell_drained = await self._play_pipeline_completion_farewell(call_id, pipeline, farewell)
                                                                 await self._terminate_call_after_audio(
                                                                     call_id,
                                                                     reason="pipeline_followup_hangup_call",
                                                                     call_outcome="agent_hangup",
+                                                                    expected_session=session,
+                                                                    audio_drain_confirmed=farewell_drained,
                                                                     audio_already_drained=True,
                                                                 )
                                                                 return
                                                         else:
                                                             try:
                                                                 await record_in_call_tool_result(
+                                                                    expected_session=session,
                                                                     session_store=self.session_store,
                                                                     call_id=call_id,
                                                                     tool_call_id=next_function_call_id,
@@ -19450,6 +20044,7 @@ class Engine:
                                     tool_result_recorded = True
                                     try:
                                         await record_in_call_tool_result(
+                                            expected_session=session,
                                             session_store=self.session_store,
                                             call_id=call_id,
                                             tool_call_id=function_call_id,
@@ -19475,6 +20070,7 @@ class Engine:
                                 if not tool_result_recorded:
                                     try:
                                         await record_in_call_tool_result(
+                                            expected_session=session,
                                             session_store=self.session_store,
                                             call_id=call_id,
                                             tool_call_id=function_call_id,
@@ -19498,6 +20094,7 @@ class Engine:
                                 if not tool_result_recorded:
                                     try:
                                         await record_in_call_tool_result(
+                                            expected_session=session,
                                             session_store=self.session_store,
                                             call_id=call_id,
                                             tool_call_id=function_call_id,
@@ -20091,29 +20688,16 @@ class Engine:
         explicit_channel_provider = str(
             channel_vars.get("AI_PROVIDER") or ""
         ).strip()
-        channel_pipeline = (
-            explicit_channel_provider
-            if explicit_channel_provider in configured_pipelines
-            else ""
-        )
-        effective_pipeline = channel_pipeline or context_pipeline
-        pipeline_profile_only = bool(
-            effective_pipeline
-            and (
-                channel_pipeline
-                or (
-                    not explicit_channel_provider
-                    and not str(
-                        getattr(no_input_context, "provider", None) or ""
-                    ).strip()
-                )
+        # Match call admission: a channel override wins. Without one, the
+        # Agent's pipeline takes precedence over its full-provider setting.
+        if explicit_channel_provider:
+            effective_pipeline = (
+                explicit_channel_provider if explicit_channel_provider in configured_pipelines else ""
             )
-        )
-        # Pipeline-only Agents and an explicit AI_PROVIDER=<pipeline> dialplan
-        # selection have no monolithic provider by design. Do not let
-        # CallSession's compatibility default accidentally select one; use the
-        # pipeline identity and the Agent/profile preferences directly.
-        if pipeline_profile_only:
+        else:
+            effective_pipeline = context_pipeline
+
+        if effective_pipeline:
             provider_name = effective_pipeline
             provider = None
         else:
@@ -20122,6 +20706,19 @@ class Engine:
                 or self.providers.get(provider_name)
             )
         if not provider and not effective_pipeline:
+            try:
+                validate_provider_settings(
+                    getattr(self.config, "providers", None), provider_names={provider_name}
+                )
+            except ConfigValidationError as exc:
+                session.context_resolution_error = f"context_resolution_failed: {exc}"
+                session.error_message = session.context_resolution_error
+                await self._save_session(session)
+                logger.error(
+                    "Selected provider has invalid settings",
+                    call_id=session.call_id, provider=provider_name, error=str(exc),
+                )
+                return
             logger.warning(
                 "Provider not found for audio profile resolution",
                 call_id=session.call_id,
@@ -20718,10 +21315,14 @@ class Engine:
             hangup_cfg = {}
             tools_cfg["hangup_call"] = hangup_cfg
         hangup_cfg["policy"] = resolved_hangup["policy"]
-        registry = generation.registry
+        registry = generation.registry.clone()
+        from src.tools.telephony.hangup import HangupCallTool
+        completion_policy = hangup_cfg.get("completion")
+        if session.is_outbound or session.external_platform:
+            completion_policy = {"default_next_step": "hangup", "destination_keys": []}
+        registry.register_instance(HangupCallTool(completion_policy))
         inline_http = getattr(context_config, "in_call_http_tools", None) if context_config else None
         if isinstance(inline_http, dict) and inline_http:
-            registry = generation.registry.clone()
             from src.tools.http.template import TemplateError
             try:
                 registry.initialize_in_call_http_tools_from_config(
@@ -22172,6 +22773,9 @@ class Engine:
             factory = self.provider_factories.get(provider_name)
 
             if not factory:
+                # A deliberately selected invalid configuration must not send
+                # caller audio or Agent instructions to the default provider.
+                validate_provider_settings(getattr(self.config, "providers", None), provider_names={provider_name})
                 fallback_name = self.config.default_provider
                 fallback_factory = self.provider_factories.get(fallback_name)
                 if fallback_factory:
@@ -22200,6 +22804,7 @@ class Engine:
 
             # Create a per-call provider instance (providers are NOT concurrency-safe across calls).
             provider = factory()
+            provider._tool_owner_session = session
             # Apply per-call context/prompt/transport overrides before start_session reads config.
             self._apply_provider_overrides(provider, session)
             self._apply_provider_output_pacing(provider, session)
@@ -22340,6 +22945,7 @@ class Engine:
                             runtime_tool_guidance = build_in_call_tool_runtime_guidance(
                                 self._tool_config_for_session(session),
                                 provider_context.get("tools") or [],
+                                completion_eligible=not session.is_outbound and not session.external_platform,
                             )
                             if runtime_tool_guidance:
                                 runtime_tool_guidance = str(runtime_tool_guidance).strip()
@@ -22578,105 +23184,50 @@ class Engine:
             return
 
         if on_failure == "dialplan_redirect":
-            context = str(
-                getattr(self.config, "provider_failure_redirect_context", "") or ""
-            ).strip()
-            extension = str(
-                getattr(self.config, "provider_failure_redirect_extension", "s") or "s"
-            ).strip()
-            priority = int(
-                getattr(self.config, "provider_failure_redirect_priority", 1) or 1
-            )
+            from src.tools.context import ToolExecutionContext
+            from src.tools.telephony.dialplan_handoff import continue_to_dialplan
+            context = str(getattr(self.config, "provider_failure_redirect_context", "") or "").strip()
             if context:
-                try:
-                    target_exists = await self.ari_client.dialplan_target_exists(
-                        session.caller_channel_id,
-                        context=context,
-                        extension=extension,
-                        priority=priority,
-                    )
-                except Exception:
-                    target_exists = False
-                    logger.warning(
-                        "Provider-failure dialplan target validation raised",
-                        call_id=session.call_id,
-                        context=context,
-                        extension=extension,
-                        priority=priority,
-                        exc_info=True,
-                    )
-                if not target_exists:
-                    logger.error(
-                        "Provider-failure dialplan target does not exist; announcing and hanging up",
-                        call_id=session.call_id,
-                        context=context,
-                        extension=extension,
-                        priority=priority,
-                    )
-                else:
-                    session.transfer_active = True
-                    session.transfer_state = "provider_failure_redirect"
-                    session.transfer_target = f"{context},{extension},{priority}"
-                    await self._save_session(session)
-                    try:
-                        redirected = await self.ari_client.continue_in_dialplan(
-                            session.caller_channel_id,
-                            context=context,
-                            extension=extension,
-                            priority=priority,
-                        )
-                    except Exception:
-                        redirected = None
-                        logger.warning(
-                            "Provider-failure dialplan redirect raised",
-                            call_id=session.call_id,
-                            context=context,
-                            extension=extension,
-                            priority=priority,
-                            exc_info=True,
-                        )
-                    if redirected is True:
-                        logger.info(
-                            "Provider-failure dialplan redirect initiated",
-                            call_id=session.call_id,
-                            context=context,
-                            extension=extension,
-                            priority=priority,
-                        )
-                        return
-
-                    if redirected is None:
-                        logger.warning(
-                            "Provider-failure redirect indeterminate; retaining transfer ownership",
-                            call_id=session.call_id,
-                            context=context,
-                            extension=extension,
-                            priority=priority,
-                        )
-                        return
-
-                    # Only an explicit rejection can safely restore cleanup
-                    # ownership before using the announcement/hangup fallback.
-                    session.transfer_active = False
-                    session.transfer_state = None
-                    session.transfer_target = None
-                    await self._save_session(session)
-                    logger.error(
-                        "Provider-failure dialplan redirect failed; announcing and hanging up",
-                        call_id=session.call_id,
-                        context=context,
-                        extension=extension,
-                        priority=priority,
-                    )
-            else:
-                logger.error(
-                    "Provider-failure dialplan redirect has no context; announcing and hanging up",
-                    call_id=session.call_id,
+                result = await continue_to_dialplan(
+                    context=ToolExecutionContext(expected_session=session, call_id=session.call_id, caller_channel_id=session.caller_channel_id,
+                        session_store=self.session_store, ari_client=self.ari_client),
+                    target=str(getattr(self.config, "provider_failure_redirect_extension", "s") or "s").strip(),
+                    description=f"{context},{getattr(self.config, 'provider_failure_redirect_extension', 's')},{getattr(self.config, 'provider_failure_redirect_priority', 1)}",
+                    transfer_type="dialplan", dialplan_context=context,
+                    priority=int(getattr(self.config, "provider_failure_redirect_priority", 1) or 1),
+                    transfer_state="provider_failure_redirect", require_valid_target=True, expected_session=session,
                 )
+                if result.get("status") == "success" or result.get("handoff_indeterminate"):
+                    self._fire_and_forget_for_call(session.call_id, self._observe_provider_failure_handoff(session),
+                                                  name=f"provider-failure-reconcile-{session.call_id}")
+                    return
+                if result.get("ownership_lost"):
+                    return
 
         await self._announce_provider_failure_and_hangup(
             session.call_id, session.caller_channel_id
         )
+
+    async def _observe_provider_failure_handoff(self, session: CallSession) -> None:
+        await self._observe_uncertain_dialplan_handoff(session)
+
+    async def _observe_uncertain_dialplan_handoff(self, session: CallSession) -> None:
+        """Observe an uncertain owner without repeating routing or deleting the caller."""
+        for _ in range(3):
+            await asyncio.sleep(0.5)
+            if await self.session_store.get_by_call_id(session.call_id) is not session or session.cleanup_in_progress:
+                return
+            try:
+                channel = await asyncio.wait_for(self.ari_client.send_command(
+                    "GET", f"channels/{session.caller_channel_id}", tolerate_statuses=[404]), timeout=0.5)
+            except Exception:
+                continue
+            if isinstance(channel, dict) and (channel.get("status") == 404 or (
+                    channel.get("id") == session.caller_channel_id and
+                    str((channel.get("dialplan") or {}).get("app_name") or "").lower() not in {"", "stasis"})):
+                await self._cleanup_call(session.call_id, expected_session=session)
+                return
+        logger.warning("Dialplan handoff needs PBX inspection; no redirect retry or caller hangup", call_id=session.call_id)
 
     async def _announce_provider_failure_and_hangup(self, call_id: str, channel_id: str) -> None:
         """HIGH-3: best-effort error prompt to the caller, then hang up the channel.
@@ -22724,7 +23275,8 @@ class Engine:
 
             # PlaybackManager tracks/gates only engine-managed TTS playbacks.
             # Attended transfer uses ad-hoc deterministic IDs; avoid warning spam for unknown IDs.
-            if playback_id not in self._ari_playback_waiters:
+            if (playback_id not in self._ari_playback_waiters
+                    or playback_id in getattr(self, "_managed_playback_waiters", set())):
                 await self.playback_manager.on_playback_finished(playback_id)
         except Exception as exc:
             logger.error("Error in PlaybackFinished handler", error=str(exc), exc_info=True)
@@ -22991,6 +23543,7 @@ class Engine:
             else:
                 # Build tool execution context
                 context = ToolExecutionContext(
+                    expected_session=session,
                     call_id=call_id,
                     caller_channel_id=session.caller_channel_id,
                     bridge_id=session.bridge_id,
@@ -23040,6 +23593,8 @@ class Engine:
                                 call_id,
                                 reason=f"{provider_name}:hangup_call",
                                 timeout_sec=15.0,
+                                call_outcome="agent_hangup",
+                                expected_session=session,
                             )
                 elif not blocked_result:
                     logger.warning(
@@ -23051,6 +23606,7 @@ class Engine:
         except asyncio.CancelledError:
             try:
                 await record_in_call_tool_result(
+                    expected_session=session,
                     session_store=self.session_store,
                     call_id=call_id,
                     tool_call_id=function_call_id,
@@ -23082,6 +23638,7 @@ class Engine:
         try:
             canonical_name = tool_registry.canonicalize_tool_name(function_name)
             await record_in_call_tool_result(
+                expected_session=session,
                 session_store=self.session_store,
                 call_id=call_id,
                 tool_call_id=function_call_id,
@@ -23135,6 +23692,7 @@ class Engine:
                 timeout_sec=farewell_timeout,
                 call_outcome="agent_hangup",
                 clear_local_farewell_pending=True,
+                expected_session=session,
             )
         if provider and hasattr(provider, 'send_tool_result') and send_provider_result:
             try:
@@ -23705,6 +24263,11 @@ class Engine:
                     latest_action_id=action_id,
                 )
                 return None
+            if action.get("_preparing"):
+                # This completion belongs to an earlier reply. The provider's
+                # DeferredTransferArmed event after result delivery (or the
+                # pipeline's inline commit) owns the later attempt.
+                return {"status": "pending", "message": "Transfer preparation is in progress."}
             if commit_marker is not None and action.get("source_tool") == "leave_voicemail":
                 commit_marker["voicemail_owner"] = True
             # Preserve #702's original pre-await gate for every legacy action.
@@ -23783,6 +24346,7 @@ class Engine:
 
             provider_name = getattr(session, "provider_name", None) or getattr(self.config, "default_provider", None)
             context = ToolExecutionContext(
+                expected_session=session,
                 call_id=call_id,
                 caller_channel_id=getattr(session, "caller_channel_id", None) or call_id,
                 bridge_id=getattr(session, "bridge_id", None),
@@ -23804,6 +24368,8 @@ class Engine:
                     status=result.get("status"),
                     message=result.get("message"),
                 )
+            if isinstance(result, dict) and result.get("status") == "pending":
+                return result
             if isinstance(result, dict) and result.get("handoff_indeterminate") is True:
                 # The channel may already belong to dialplan. Do not cancel,
                 # speak, terminate, or replay an uncertain external handoff.
@@ -24076,6 +24642,7 @@ class Engine:
         except (TypeError, ValueError):
             created_at = time.time()
         await record_in_call_tool_result(
+            expected_session=session,
             session_store=self.session_store,
             call_id=session.call_id,
             tool_call_id=tool_call_id,
@@ -24799,6 +25366,7 @@ class Engine:
         from src.tools.base import ToolPhase
         from src.tools.context import PostCallContext
         tool_registry = self._tool_registry_for_session(session)
+        history_call_id = getattr(session, "history_call_id", None) or call_id
         
         try:
             # Get context config for this call
@@ -24860,8 +25428,8 @@ class Engine:
             # placeholder per tool BEFORE scheduling (so a killed engine still
             # shows what was supposed to run), then update with the result.
             try:
-                from src.core.call_history import get_call_history_store
-                history_store = get_call_history_store()
+                from src.core.call_history import get_call_history_store_async
+                history_store = await get_call_history_store_async()
             except Exception:
                 history_store = None
             phase = "post_call"
@@ -24950,7 +25518,7 @@ class Engine:
                 if history_store is not None:
                     try:
                         await history_store.update_phase_tool(
-                            call_id=call_id,
+                            call_id=history_call_id,
                             phase=phase,
                             tool_name=tool_name,
                             started_at=started_at_iso,
@@ -24994,7 +25562,7 @@ class Engine:
                     tool_starts[tool.definition.name] = started_at_iso
                     try:
                         await history_store.append_phase_tool(
-                            call_id=call_id,
+                            call_id=history_call_id,
                             phase=phase,
                             record={
                                 "name": tool.definition.name,

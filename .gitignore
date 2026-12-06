@@ -44,6 +44,7 @@ htmlcov/
 .cache
 nosetests.xml
 coverage.xml
+coverage.json
 *.cover
 *.py,cover
 .hypothesis/
@@ -202,6 +203,7 @@ docker-data/
 
 # Admin UI user database (generated at first login)
 config/users.json
+config/login_origins.db*
 
 # One-time admin password written on first run / rotation (root-only secret)
 config/.first-run-password
