@@ -105,6 +105,8 @@ class ContextConfig:
     # Partial per-agent override of the global no_input policy. Missing fields
     # inherit their global value.
     no_input: Optional[Dict[str, Any]] = None
+    # Per-agent Wait UX override during pipeline tool execution (filler + gentle typing).
+    tool_wait_ux: Optional[Dict[str, Any]] = None
 
 
 def resolve_effective_voice(

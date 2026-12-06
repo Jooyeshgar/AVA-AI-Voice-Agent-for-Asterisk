@@ -142,6 +142,19 @@ Current coverage is ~28%. The CI gate enforces a baseline threshold. Help us inc
 - `src/tools/business/` — email dispatcher, transcript request
 - `src/core/` — session store, audio gating, transport orchestrator
 
+## Persian telephone pipeline
+
+Run `pytest tests/test_jev_routes.py tests/test_live_turn.py -q` for Jev intent,
+tool permissions, decision confidence, and WebRTC interruption checks. The Jev
+tests stub the decision service. The WebRTC test mixes the repository's public
+speech sample with deterministic line noise.
+
+In the Persian Voice Server checkout, run
+`.venv/bin/python -m unittest discover -s tests -v` for the live Silero gate,
+synthetic Persian speech at multiple rates, and endpoint timing expressed in
+audio frames. To measure latency through the deployed pipeline, time Jev's
+decision request and caller audio separately on the SIP test extension.
+
 ## Manual Testing
 
 For telephony features, you need a live Asterisk setup. The test flow is:

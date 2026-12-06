@@ -89,6 +89,59 @@ See the validated configurations in `config/`:
 - `ai-agent.golden-elevenlabs.yaml` - ElevenLabs Agent (monolithic, premium voice)
 - `ai-agent.golden-local-hybrid.yaml` - Local Hybrid (pipeline, privacy-focused)
 
+For OpenAI-compatible LLM pipelines that emit text-form tool calls, set
+`options.llm.strip_tool_call_markup` to `true` to filter tool-call blocks
+from spoken output. Structured API tool calls continue through the normal
+tool system.
+
+For the Jooyeshgar phone pipeline, `options.llm.jev_fast_faq.replies` may
+define fixed `text` and local `wav` values for `company_name` and
+`about_jooyeshgar`. Short candidate questions race a scoped OpenRouter
+Decisions request against first output from the normal LLM. A matching WAV
+plays only when the Jev route wins with probability at least 0.90. Other
+turns and slow or failed decisions use the normal response path.
+
+Set `options.llm.jev_fast_faq.search` to `true` to allow Jev to select the
+existing read-only Jooyeshgar search tools for single-intent utterances with
+a locally extractable query. Agent tool permissions and the current schema
+still apply. Exact structured results can use a short template, and an
+immediate caller follow-up can select a seller from the same result. A clear
+confirmation such as `آره بگید` can accept a seller-name offer. Jev still
+requires its farewell decision and the agent's hangup tool permission before
+taking the farewell route for phrases such as `خدافظ` and `بدرود`. With
+`direct_sellers` enabled, AVA names matching advertisers without implying
+stock. For live Jev searches, `options.llm.jev_fast_faq.search_ack`
+can specify a list of prerecorded `wavs` and a `delay_ms` from 0 to 2000.
+The agent must have filler enabled and permission for the lookup. AVA rotates
+the clips while the decision and lookup run. Set `pending_wavs` to short,
+neutral clips for live AudioSocket searches with local VAD. AVA plays a clip
+when the partial transcript matches an enabled lookup while cloud transcription
+is pending. Caller speech interrupts this
+clip, and a completed cue also covers the wait before a search. With typing
+enabled, short keyboard bursts start after at least 1.2 seconds of search wait
+and stop when the answer is ready.
+
+Set `options.stt.telephone_live_turns: true` for a streaming-downstream
+AudioSocket pipeline that uses the Persian Voice Server's chunked transcription
+endpoints. Configure the endpoint's silence duration as appropriate for the
+model. AVA sends fixed-size REST chunks, retains caller audio preceding a
+confirmed interruption, and waits for any final transcription in progress
+before requesting clarification. During playback, WebRTC VAD and the acoustic
+duration check admit sustained caller speech and suppress brief backchannels,
+broadband hiss and isolated loud peaks. Greeting protection and the barge-in
+cooldown still apply. Search cues, keyboard waits, and the streamed farewell
+can be interrupted once those conditions are met. Bridge check-ins and
+transfer screening retain their existing protections. Conversation history counts whole synthesized
+segments after they are sent. The engine owns farewell playback and allows
+caller speech to interrupt it before it commits the hangup. This
+is a per-pipeline deployment setting. Other audio transports keep their
+existing behavior. `options.llm.jev_fast_faq.catalog_aliases` enables exact
+catalog normalization in the Jev route. These specialized settings are
+managed in deployment YAML alongside the endpoint profile. When an HTTP endpoint on
+`127.0.0.1`, `::1`, or `localhost` fails to connect during startup, AVA retries
+pipeline connectivity in the background while that failure persists.
+
+
 ### Additional Pipeline Providers (v6.4.0+)
 - **Azure Speech Service** — Modular STT (`azure_stt`) and TTS (`azure_tts`) pipeline adapters. See [Provider-Azure-Setup.md](Provider-Azure-Setup.md).
 - **MiniMax LLM** — Pipeline LLM adapter (`minimax_llm`). See [Provider-MiniMax-Setup.md](Provider-MiniMax-Setup.md).
@@ -452,6 +505,17 @@ Controls interruption of TTS playback when the caller speaks.
 - barge_in.post_tts_end_protection_ms: default 250 ms; 0 disables the guard. Suppresses caller input briefly after playback to reject echo tails; larger values can clip an early caller reply. Engine-gated Google sessions send silence instead of dropping frames on AudioSocket, ExternalMedia and WebSocket. Playback completion supersedes generation/token completion: protection starts when the last audio is emitted (or remote playback completes), including input received during the transport quiet wait. Time spent in that wait counts toward the guard. Gemini 3.8 native full-duplex and other native continuous-input providers retain real input; ordinary local/pipeline media paths retain their existing guard behavior.
 - barge_in.pipeline_min_ms: 80–250 ms. Pipeline-only (local file playback) minimum talk duration before triggering barge-in.
 - barge_in.pipeline_energy_threshold: 200–1200. Pipeline-only RMS threshold (more sensitive than full-agent mode).
+- barge_in.pipeline_live_energy_threshold: 100–10000 (optional). RMS threshold override for `telephone_live_turns` pipelines; when unset, defaults to `min(pipeline_energy_threshold, 450)`.
+- barge_in.pipeline_farewell_barge_in_enabled: true/false (default `true`). Allows caller barge-in during `pipeline-tts-farewell` playback; set `false` to prevent mid-farewell interruptions.
+- barge_in.pipeline_live_finish_sentence_on_barge: true/false (default `false`). For live AudioSocket turns with local VAD and sentence-by-sentence TTS, prepares a complete sentence or clip before playback. On barge-in, finishes that audio while forwarding caller speech to STT immediately. Cues, typing, and other playback paths use immediate interruption.
+- barge_in.pipeline_live_pvad_enabled: true/false (default `false`). Enables the experimental speaker-profile veto during live AudioSocket playback. Validate it on the target callers and phone hardware before enabling it.
+- barge_in.pipeline_adaptive_noise_floor_enabled: true/false (default `false`). Tracks background AC RMS noise on `telephone_live_turns` and adapts the effective barge-in threshold between the base threshold and `pipeline_adaptive_noise_floor_max_threshold`.
+- barge_in.pipeline_adaptive_noise_floor_multiplier: 1.0–6.0 (default `2.2`). Multiplier applied to the tracked noise floor when `pipeline_adaptive_noise_floor_enabled` is true.
+- barge_in.pipeline_adaptive_noise_floor_max_threshold: 200–10000 (default `1800`). Upper clamp for the adaptive noise-floor barge-in threshold.
+- barge_in.pipeline_live_barge_soft_min_ms: 80–2000 (default `320`). Minimum voiced duration (ms) before assertive speech triggers barge-in in `AcousticBargeClassifier`.
+- barge_in.pipeline_live_barge_sustained_ms: 120–3000 (default `520`). Sustained speech duration (ms) that triggers barge-in regardless of assertive peak checks.
+- barge_in.pipeline_live_barge_assertive_rms: 100–10000 (default `950`). Base time-weighted RMS level required to treat speech as assertive barge-in.
+- barge_in.pipeline_live_barge_assertive_peak_rms: 100–15000 (default `1500`). Base peak frame RMS level required (for >= 40 ms) to treat speech as assertive barge-in.
 - barge_in.pipeline_talk_detect_enabled: true/false. Pipeline-only; uses Asterisk `TALK_DETECT` (ARI `ChannelTalkingStarted`) to trigger barge-in during channel playback.
 - barge_in.pipeline_talk_detect_silence_ms: 800–2000. Pipeline-only; `TALK_DETECT(set)` silence window.
 - barge_in.pipeline_talk_detect_talking_threshold: 1–32768 (default 256). Pipeline-only; global Asterisk `TALK_DETECT(set)` DSP magnitude threshold. Audio profiles can override it with `profiles.<name>.talk_detect_talking_threshold`; `wideband_pcm_16k` uses the live-validated value 1000 to reject wideband playback echo while retaining caller barge-in.

@@ -238,6 +238,33 @@ Both figures come from `call_records.context_name` in `call_history.db` joined o
 - [FreePBX-Integration-Guide.md](FreePBX-Integration-Guide.md) — dialplan setup and channel variable reference.
 
 
+### Optional local audio for pipeline agents
+
+In agent `extra_json.tool_wait_ux`, `greeting_clip` may specify `text` and
+`wav` for an exact greeting match. An edited greeting falls back to the
+configured TTS. For streaming pipelines, `search_tools` restricts wait audio
+to the named tools and `modes` rotates entries with an optional `filler_wav`
+and a `typing` toggle. When `typing_min_delay_ms` is set to a positive integer
+up to 5000, all modes can play keyboard audio after that much elapsed tool
+wait, provided typing is enabled and the response is still pending. If a
+spoken clip is playing, typing starts after the clip. The existing speech
+and typing enable flags still apply.
+For AudioSocket pipeline agents using local barge-in, set
+`confirm_barge_speech` to require sustained speech evidence while the agent
+is playing audio. This does not change Asterisk TALK_DETECT.
+For streaming overlap, `early_ack` may specify a local `wav` or a list of
+`wavs` and a
+`delay_ms` from 100 to 2000. The clip plays on the response stream while the
+answer is pending. A ready answer preempts the clip. A turn that has already
+played the clip skips the next spoken wait cue. Multiple WAVs play in a
+shuffled cycle shared with the tool-wait cue, without consecutive repeats.
+Set `early_ack.typing_while_waiting` to `true` to also play the configured
+keyboard clip after the early cue while a streamed reply is pending. The
+same typing enable flag and minimum delay apply. The reply preempts typing,
+and a search that takes over this stream does not start another keyboard loop.
+Use short PCM16 WAVs visible inside the engine container and restart the engine
+when replacing audio at the same path.
+
 ## After conversation
 
 Under Agent Tools, **After conversation** inherits or narrows the global completion destinations and default. The shared transfer resource policy still applies. Optional surveys require caller acceptance and an explicit `hangup_call.next_step`; explicit `hangup` disconnects after the farewell. Agent changes apply to new conversations. See [Conversation completion](Conversation-Completion.md).

@@ -1609,7 +1609,7 @@ async def test_google_truncation_uses_guarded_call_tts(monkeypatch, continuation
     try:
         await engine._ensure_pipeline_runner(session, forced=True)
         await asyncio.wait_for(stt.started.wait(), 2)
-        await stt.results.put("Tell me the office hours")
+        await stt.results.put("ساعت کاری رو می‌گید؟")
         await asyncio.wait_for(raised.wait(), 2)
         if cleanup:
             # The response handler performs its ownership gate before yielding.
@@ -1617,7 +1617,7 @@ async def test_google_truncation_uses_guarded_call_tts(monkeypatch, continuation
             engine.playback_manager.play_audio.assert_not_awaited()
         else:
             text = await asyncio.wait_for(spoken.get(), 2)
-            assert text == "I'm sorry, I couldn't complete that response. Could you ask again?"
+            assert text == "ببخشید، نتونستم پاسخ رو کامل کنم؛ می‌شه یک بار دیگه بفرمایید؟"
             assert session.conversation_history[-1]["content"] == text
             engine.playback_manager.play_audio.assert_awaited_once()
         assert len(calls) == (2 if continuation else 1)

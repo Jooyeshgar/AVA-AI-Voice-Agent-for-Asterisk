@@ -9,6 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Preserve caller audio until AudioSocket's optional sentence drain finishes
+  after an interruption.
+- Keep Persian interruption recovery from asking the caller to repeat while
+  their final transcription is still pending.
+- Add configurable `barge_in.pipeline_live_energy_threshold` (`650` in local config)
+  with DC-offset removal across AudioSocket, ExternalMedia, and WebRTC VAD checks
+  so line DC bias and minor handset noise do not trigger mid-sentence cutoffs.
+- Enforce Agent tool allowlists on speculative MCP prefetches, slice cached
+  base-query MCP results for narrower `limit` follow-ups, and prevent unhandled
+  exceptions or hung timeouts on shielded inflight MCP tasks.
+- Fix live pipeline state bugs: isolate per-call Jev `decisions_url` via `contextvars`,
+  flush trailing `_ChatToolMarkupFilter` buffers, prevent multi-tool `early_ack_tail`
+  reuse, clear `NoInputWatchdog` processing on early returns, avoid duplicate user
+  history on serial fallback interruption, record tool-continuation turn latencies and
+  `agent_hangup` outcome, honor Agent `replace` hangup policies on Jev farewells,
+  and reduce per-frame μ-law fast-path / empty-STT log spam to debug.
+- Require fresh speech evidence for each Persian pipeline playback and reject
+  broadband hiss, isolated peaks and unconfirmed AudioSocket packet formats
+  during barge-in.
+- Rotate short Persian acknowledgements for authorized Jev searches while the
+  decision and tool run. Preserve complete cue audio through brief queue stalls.
+- Give Persian Jev callers direct, grounded seller answers, focused repeats,
+  and softer keyboard bursts reserved for slow searches.
+- Recognize more Persian Jev farewells and distinguish seller-name confirmations
+  from follow-up questions.
+- Retry loopback HTTP pipeline connectivity after engine startup so a late-starting
+  Persian Voice Server can recover its pipeline health status.
+
 - Grok caller speech preserves a completed response's buffered blind-transfer handoff until playback drains; cancellation and transfer failure still release the pending action and restore normal interruption (#909).
 - Deferred blind transfers fail closed when initial or final admission is rejected, including ownership changes during predial preparation (#908).
 - Google Live sends raw MCP tool schemas through `parametersJsonSchema`, preserving `$schema`, nested `additionalProperties`, and the original execution schema while allowing session setup to succeed (#906).
@@ -177,6 +205,22 @@ maintainer `hkjarral`; verified roles are recorded in [contributors](CONTRIBUTOR
 
 ### Added
 
+- Add opt-in live telephone turn handling for Persian STT pipelines,
+  with interruption preroll, playback-aware history, and catalog aliases.
+- Keep AudioSocket dialogue alive after interrupted playback and await pending
+  transcription before asking callers to repeat themselves.
+
+- Allow Jev to dispatch authorized Jooyeshgar searches and use grounded results for short answers and immediate follow-ups.
+
+- Allow the Jooyeshgar pipeline to race a Jev FAQ decision against LLM output and play a prerecorded answer.
+
+- Streaming pipeline agents can play an early local acknowledgement while awaiting response audio.
+- Rotate recorded acknowledgement variants without repeats and preserve an audible cue when a search starts.
+- Allow an agent to follow an early acknowledgement with local keyboard audio while a streamed reply is pending.
+
+- Pipeline agents can play a matching pre-generated greeting and rotate local speech and keyboard audio during selected tool calls.
+- Pipeline agents can defer keyboard audio until a configurable wait threshold and stop it as soon as response audio is ready.
+
 - Grok providers can set playback speed, reasoning effort, transcription hints and spoken pronunciation replacements in YAML or Admin. The PCM fallback preserves playback speed, and the config loader reports unrecognized Grok field names (#886). The provider editor supports versioned Grok Voice 3.0 selection and preserves existing model pins. Setup now links to current xAI pricing and explains AVA’s configurable long-session warning.
 - **SenseVoice STT in Sherpa offline mode** ([#407](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/issues/407)): `stt_backend=sherpa` with `sherpa_model_type=offline` now auto-detects SenseVoice model directories (`model*.onnx` + `tokens.txt`) and loads them through the bundled `sherpa-onnx`, with no new dependencies. New `SHERPA_SENSE_VOICE_LANGUAGE` (`auto|zh|en|ja|ko|yue`) and `SHERPA_SENSE_VOICE_USE_ITN` settings are available in the Models page, Environment page and Health widget (the Local Provider editor links to these global controls), are persisted to `.env`/YAML, are verified after a switch even when the model path is unchanged, and roll back on failure. Runtime status reports the model family and effective settings. Models without SenseVoice metadata are rejected with a diagnostic before native loading instead of terminating the server. Emotion and audio-event tags are kept out of transcripts. Catalog adds the int8 SenseVoiceSmall export (zh/en/ja/ko/yue); applying it from the Models page selects offline mode unless an operator chose a mode.
 
@@ -187,6 +231,10 @@ maintainer `hkjarral`; verified roles are recorded in [contributors](CONTRIBUTOR
   commit on `main` as part of retiring the legacy development branches.
 
 ### Fixed
+
+- Filter text-form tool calls before OpenAI-compatible pipeline speech when enabled for the pipeline.
+
+- Preserve wait audio after a tool-only streaming turn drains and allow AudioSocket agents to confirm caller speech before interrupting playback.
 
 - Grok calls routed from another provider now use the Grok instance’s default when the inherited Agent voice belongs to a different catalog. Per-call overrides and clone IDs retain their values. Logs identify the voice sent and any different voice confirmed by xAI (#884).
 - The Grok provider and Agent editors now share the 28 built-in xAI voices and continue to accept custom cloned voice IDs (#883).

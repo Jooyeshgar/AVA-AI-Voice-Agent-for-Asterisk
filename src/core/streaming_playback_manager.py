@@ -26,6 +26,7 @@ from src.audio.resampler import (
 from src.core.session_store import SessionStore
 from src.audio.transports.output import OutputFrame, create_output_transport
 from src.core.models import CallSession, GreetingMediaState, PlaybackRef
+from src.pipelines.live_turn import SpokenPlayback
 from src.config.provider_instances import FULL_AGENT_KINDS_WITH_NATIVE_TTS_GATING
 from src.utils.diagnostic_paths import (
     DEFAULT_DIAGNOSTIC_TAP_DIR,
@@ -45,6 +46,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 logger = structlog.get_logger(__name__)
 
 _JITTER_SENTINEL = object()
+
 
 class ProviderAudioChunk(bytes):
     """Keep provider item identity attached to its queued bytes until wire admission."""
@@ -887,6 +889,9 @@ class StreamingPlaybackManager:
                 'tap_first_window_post': bytearray(),
                 'tap_first_window_done': False,
                 'segments_played': 0,
+                'duck_target_gain': 1.0,
+                'duck_current_gain': 1.0,
+                'echo_ref_pcm': bytearray(),
                 'idle_ticks': 0,
                 'idle_cutoff_ticks': idle_cutoff_ticks,
                 'last_real_emit_ts': None,
@@ -970,9 +975,14 @@ class StreamingPlaybackManager:
             bytes_since_last_upsert = 0
             
             while True:
+                info_check = self.active_streams.get(call_id)
+                if info_check is not None and info_check.get("stop_requested"):
+                    raise asyncio.CancelledError
                 try:
-                    # Wait for audio chunk with timeout
-                    chunk = await asyncio.wait_for(audio_chunks.get(), timeout=fallback_timeout)
+                    # Wait for audio chunk with timeout (use asyncio.timeout on 3.11+
+                    # to avoid asyncio.wait_for swallowing CancelledError when fut.done()).
+                    async with asyncio.timeout(fallback_timeout):
+                        chunk = await audio_chunks.get()
 
                     if isinstance(chunk, _TransportBoundary):
                         await jitter_buffer.put(chunk)
@@ -1030,6 +1040,10 @@ class StreamingPlaybackManager:
                             last_upsert_time = time.time()
                     except Exception:
                         logger.debug("Streaming metrics update failed", call_id=call_id)
+
+                    info_put = self.active_streams.get(call_id)
+                    if info_put is not None and info_put.get("stop_requested"):
+                        raise asyncio.CancelledError
 
                     # Enqueue provider chunk for downstream processing
                     await jitter_buffer.put(chunk)
@@ -1151,8 +1165,7 @@ class StreamingPlaybackManager:
             )
             stream_info = self.active_streams.get(call_id)
             externally_stopped = bool(
-                cancelling
-                and stream_info is not None
+                stream_info is not None
                 and stream_info.get("stop_requested")
             )
             if externally_stopped:
@@ -1427,6 +1440,23 @@ class StreamingPlaybackManager:
                 except Exception:
                     pass
                 continue
+            offset = stream_info.get("converted_output_bytes", 0) + len(processed_chunk)
+            stream_info["converted_output_bytes"] = offset
+            spoken_part = getattr(chunk, "spoken_part", None)
+            if spoken_part is not None:
+                playback = stream_info.get("spoken_playback")
+                if playback is None:
+                    playback = SpokenPlayback(
+                        sent_bytes=stream_info.get("real_tx_bytes", 0),
+                        first_reply_byte=offset - len(processed_chunk),
+                        caller_voice_ended_at=spoken_part.caller_voice_ended_at,
+                    )
+                    stream_info["spoken_playback"] = playback
+                if spoken_part.playback is None:
+                    spoken_part.output_start = offset - len(processed_chunk)
+                    spoken_part.playback = playback
+                spoken_part.converted_source_bytes += len(chunk)
+                spoken_part.output_end = offset
             if stream_info.get('greeting_media_guard'):
                 # Until the first speech write succeeds, fallback needs the
                 # original source bytes rather than a mixture of a converted
@@ -1822,6 +1852,32 @@ class StreamingPlaybackManager:
                     info['last_real_emit_monotonic'] = time.monotonic()
                     info['idle_ticks'] = 0
                     info['real_tx_bytes'] = int(info.get('real_tx_bytes', 0) or 0) + speech_bytes
+                    playback = info.get("spoken_playback")
+                    if playback is not None:
+                        playback.sent_bytes = info["real_tx_bytes"]
+                        if playback.first_reply_byte is not None and playback.sent_bytes > playback.first_reply_byte:
+                            ended_at = playback.caller_voice_ended_at
+                            playback.first_reply_byte = None
+                            if ended_at is not None:
+                                latency_ms = round(max(0, time.monotonic() - ended_at) * 1000)
+                                samples = getattr(self, "_voice_to_audio_samples", None)
+                                if samples is None:
+                                    from collections import deque
+                                    samples = deque(maxlen=200)
+                                    self._voice_to_audio_samples = samples
+                                samples.append(latency_ms)
+                                ordered = sorted(samples)
+                                p50_ms = ordered[len(ordered) // 2]
+                                p95_idx = min(len(ordered) - 1, max(0, int(round(0.95 * (len(ordered) - 1)))))
+                                p95_ms = ordered[p95_idx]
+                                logger.info(
+                                    "Pipeline first answer audio sent",
+                                    call_id=call_id,
+                                    voice_end_to_audio_ms=latency_ms,
+                                    voice_end_to_audio_p50_ms=p50_ms,
+                                    voice_end_to_audio_p95_ms=p95_ms,
+                                    voice_end_to_audio_samples=len(ordered),
+                                )
             except Exception:
                 pass
             if greeting_silence:
@@ -2273,7 +2329,7 @@ class StreamingPlaybackManager:
             ):
                 self._resample_states[call_id] = None
                 try:
-                    logger.info(
+                    logger.debug(
                         "🎯 μ-law → PCM16 FAST PATH - Simple decode only",
                         call_id=call_id,
                         chunk_bytes=len(chunk),
@@ -3371,6 +3427,26 @@ class StreamingPlaybackManager:
                     if len(conns) > 1:
                         logger.debug("AudioSocket broadcast sent", call_id=call_id, stream_id=stream_id, recipients=len(conns))
                     return True
+                # Record pre-duck 8kHz PCM reference for acoustic echo guard, then apply smooth DUAL ducking.
+                if chunk and fmt in ("slin", "slin16"):
+                    if sample_rate == 8000:
+                        ref_buf = stream_info.get("echo_ref_pcm")
+                        if isinstance(ref_buf, bytearray):
+                            ref_buf.extend(chunk)
+                            if len(ref_buf) > 3840:
+                                del ref_buf[: len(ref_buf) - 3840]
+                    target_gain = float(stream_info.get("duck_target_gain", 1.0))
+                    prev_gain = float(stream_info.get("duck_current_gain", 1.0))
+                    if (target_gain < 0.999 or prev_gain < 0.999) and (len(chunk) & 1) == 0:
+                        import numpy as np
+
+                        pcm_i16 = np.frombuffer(chunk, dtype=np.int16)
+                        if pcm_i16.size:
+                            ramp = np.linspace(prev_gain, target_gain, pcm_i16.size, dtype=np.float32)
+                            scaled = np.clip(pcm_i16.astype(np.float32) * ramp, -32768.0, 32767.0)
+                            chunk = scaled.astype(np.int16).tobytes()
+                        stream_info["duck_current_gain"] = target_gain
+
                 # Normal single-conn send
                 success = await self._selected_output_transport().write(OutputFrame(
                     call_id, chunk, fmt, sample_rate, connection_id=conn_id,
@@ -4668,6 +4744,20 @@ class StreamingPlaybackManager:
         timestamp = int(time.time() * 1000)
         return f"stream:{playback_type}:{call_id}:{timestamp}"
     
+    def set_ducking(self, call_id: str, gain: float) -> None:
+        """Adjust outbound stream attenuation smoothly for transient DUAL overlap."""
+        info = self.active_streams.get(call_id)
+        if info is not None:
+            info["duck_target_gain"] = max(0.05, min(1.0, float(gain)))
+
+    def get_recent_outbound_pcm(self, call_id: str) -> bytes:
+        """Return recent pre-duck 8kHz slin16 outbound audio for echo guard."""
+        info = self.active_streams.get(call_id)
+        if not info:
+            return b""
+        buf = info.get("echo_ref_pcm")
+        return bytes(buf) if buf else b""
+
     def is_stream_active(self, call_id: str, stream_id: Optional[str] = None) -> bool:
         """Return True if the requested streaming playback is active."""
         info = self.active_streams.get(call_id)

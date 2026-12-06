@@ -195,3 +195,460 @@ async def test_quiet_first_frame_does_not_byte_swap_the_call(rate):
     assert second == struct.pack(f"<{n}h", *speech)
     assert s.vad_state["format_probe_done"] is True
     assert s.vad_state["pcm16_inbound_swap"] is False
+
+
+def live_pipeline_playback(monkeypatch, *, greeting=False):
+    import asyncio
+
+    e, s, _, _ = non_continuous_engine(monkeypatch)
+    e.config.default_provider = "pipeline"
+    e.config.barge_in.pipeline_energy_threshold = 1200
+    e.config.barge_in.greeting_protection_ms = 1000
+    e._call_providers.pop(s.call_id)
+    e._pipeline_forced[s.call_id] = True
+    e._pipeline_queues[s.call_id] = asyncio.Queue()
+    s.provider_name = "pipeline"
+    s.conversation_state = "greeting" if greeting else "active"
+    s.audio_capture_enabled = False
+    s.vad_state["pipeline_live_turns"] = True
+    return e, s, e._pipeline_queues[s.call_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["greeting", "reply", "search-cue", "typing", "live-farewell"])
+async def test_live_pipeline_interrupts_playback_and_forwards_preroll_once(monkeypatch, phase):
+    from src.engine import Engine
+
+    e, s, queue = live_pipeline_playback(monkeypatch, greeting=phase == "greeting")
+    monkeypatch.setattr(engine_module, "PIPELINE_STT_SAMPLE_RATE_HZ", 8000)
+    # This test controls VAD decisions to exercise ingress and actual playback cancellation.
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    e._apply_barge_in_action = Engine._apply_barge_in_action.__get__(e)
+    playback_type = {
+        "greeting": "pipeline-greeting",
+        "live-farewell": "pipeline-tts-farewell",
+    }.get(phase, "pipeline-tts")
+    stream_id = f"{playback_type}-{phase}"
+    playback = {"stream_id": stream_id, "playback_type": playback_type}
+    e.streaming_playback_manager.active_streams[s.call_id] = playback
+    await e.session_store.upsert_call(s)
+    await e.session_store.set_gating_token(s.call_id, stream_id)
+    frame = biased_frame(1200, 0)
+    for _ in range(15):
+        await e._audiosocket_handle_audio("ingress", frame)
+    e.streaming_playback_manager.stop_streaming_playback.assert_not_awaited()
+    assert queue.empty()
+
+    await e._audiosocket_handle_audio("ingress", frame)
+    e.streaming_playback_manager.stop_streaming_playback.assert_awaited_once_with(s.call_id)
+    assert playback["end_reason"] == "barge-in"
+    assert s.vad_state["pipeline_barge_epoch"] == 1
+    assert not s.tts_tokens
+    assert s.audio_capture_enabled
+    assert queue.get_nowait() == frame.payload * 16
+    await e._audiosocket_handle_audio("ingress", frame)
+    assert queue.get_nowait() == frame.payload
+    assert queue.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate", ["disabled", "talk_detect", "early_greeting", "early_reply",
+                                  "cooldown", "bridge_check_in", "bridge_farewell", "transfer"])
+async def test_live_pipeline_barge_in_respects_protected_playback(monkeypatch, gate):
+    e, s, queue = live_pipeline_playback(monkeypatch, greeting=gate == "early_greeting")
+    fixed_now = time.time()
+    if gate in ("early_greeting", "early_reply", "cooldown"):
+        monkeypatch.setattr(engine_module.time, "time", lambda: fixed_now)
+    if gate == "disabled":
+        e.config.barge_in.enabled = False
+    elif gate == "talk_detect":
+        s.vad_state["pipeline_talk_detect"] = {"enabled": True}
+    elif gate == "early_greeting":
+        s.tts_started_ts = fixed_now - 0.8
+    elif gate == "early_reply":
+        s.tts_started_ts = fixed_now - 0.05
+    elif gate == "cooldown":
+        s.last_barge_in_ts = fixed_now - 0.1
+    elif gate == "bridge_check_in":
+        s.tts_tokens.add("no-input-check-in")
+    elif gate == "bridge_farewell":
+        s.tts_tokens.add("pipeline-farewell:bridge")
+    elif gate == "transfer":
+        e._session_has_pending_attended_transfer = lambda _: True
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    await e.session_store.upsert_call(s)
+    for _ in range(35):
+        await e._audiosocket_handle_audio("ingress", biased_frame(1800, 0))
+    e._apply_barge_in_action.assert_not_awaited()
+    assert queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_new_playback_cannot_barge_in_using_the_previous_playbacks_speech(monkeypatch):
+    e, s, queue = live_pipeline_playback(monkeypatch)
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    await e.session_store.upsert_call(s)
+    for _ in range(15):
+        await e._audiosocket_handle_audio("ingress", biased_frame(1500, 0))
+    s.tts_started_ts += 1
+    await e._audiosocket_handle_audio("ingress", biased_frame(1500, 0))
+    e._apply_barge_in_action.assert_not_awaited()
+    assert queue.empty()
+    assert s.barge_in_candidate_ms == 20
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("packet_ms", [20, 40])
+@pytest.mark.parametrize("kind", ["dc", "fan", "line"])
+async def test_live_pipeline_rejects_loud_background_noise_on_real_vad(monkeypatch, kind, packet_ms):
+    e, s, queue = live_pipeline_playback(monkeypatch, greeting=True)
+    await e.session_store.upsert_call(s)
+    rng = random.Random(301)
+    frame_samples = 8 * packet_ms
+    for start in range(0, 8000, frame_samples):
+        if kind == "dc":
+            samples = [2800] * frame_samples
+        elif kind == "fan":
+            samples = [int(530 * math.sin(2 * math.pi * 140 * i / 8000)) + rng.randint(-600, 600)
+                       for i in range(start, start + frame_samples)]
+        else:
+            samples = [rng.randint(-1800, 1800) for _ in range(frame_samples)]
+        await e._audiosocket_handle_audio("ingress", slin_frame(samples, 8000))
+    e._apply_barge_in_action.assert_not_awaited()
+    assert queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_live_pipeline_does_not_replace_missing_vad_with_an_energy_interrupt(monkeypatch):
+    e, s, queue = live_pipeline_playback(monkeypatch)
+    monkeypatch.setattr(engine_module, "WEBRTC_VAD_AVAILABLE", False)
+    await e.session_store.upsert_call(s)
+    for _ in range(30):
+        await e._audiosocket_handle_audio("ingress", biased_frame(6000, 0))
+    e._apply_barge_in_action.assert_not_awaited()
+    assert queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_live_greeting_ignores_a_short_quiet_backchannel(monkeypatch):
+    e, s, queue = live_pipeline_playback(monkeypatch, greeting=True)
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    await e.session_store.upsert_call(s)
+    for _ in range(19):
+        await e._audiosocket_handle_audio("ingress", biased_frame(650, 0))
+    for _ in range(7):
+        await e._audiosocket_handle_audio("ingress", biased_frame(0, 0))
+    e._apply_barge_in_action.assert_not_awaited()
+    assert queue.empty()
+    assert s.barge_in_candidate_ms == 0
+    assert "pipeline_barge_preroll" not in s.vad_state
+
+
+@pytest.mark.asyncio
+async def test_live_pipeline_accepts_a_fresh_interruption_after_cooldown(monkeypatch):
+    e, s, queue = live_pipeline_playback(monkeypatch)
+    now = time.time()
+    s.last_barge_in_ts = now
+    clock = [now]
+    monkeypatch.setattr(engine_module.time, "time", lambda: clock[0])
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    await e.session_store.upsert_call(s)
+
+    for _ in range(16):
+        await e._audiosocket_handle_audio("ingress", biased_frame(1200, 0))
+    e._apply_barge_in_action.assert_not_awaited()
+    for _ in range(9):
+        await e._audiosocket_handle_audio("ingress", biased_frame(0, 0))
+    clock[0] += .51
+    for _ in range(16):
+        await e._audiosocket_handle_audio("ingress", biased_frame(1200, 0))
+    e._apply_barge_in_action.assert_awaited_once()
+    assert not queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_live_pipeline_subtracts_dc_offset_and_respects_live_threshold(monkeypatch):
+    from src.engine import Engine
+
+    e, s, queue = live_pipeline_playback(monkeypatch)
+    e.config.barge_in.pipeline_live_energy_threshold = 650
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    e._apply_barge_in_action = Engine._apply_barge_in_action.__get__(e)
+    e.streaming_playback_manager.active_streams[s.call_id] = {
+        "stream_id": "s1",
+        "playback_type": "pipeline-tts",
+    }
+    await e.session_store.upsert_call(s)
+
+    # Heavy DC offset (-859) with sub-threshold AC amplitude (400) has raw RMS ~947,
+    # but AC RMS 400 < 650, so it must NOT trigger barge-in or accumulate candidate ms.
+    for _ in range(30):
+        await e._audiosocket_handle_audio("ingress", biased_frame(400, -859))
+    e.streaming_playback_manager.stop_streaming_playback.assert_not_awaited()
+    assert s.barge_in_candidate_ms == 0
+    assert queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_live_pipeline_live_threshold_650_rejects_600_and_accepts_700(monkeypatch):
+    from src.engine import Engine
+
+    e, s, queue = live_pipeline_playback(monkeypatch)
+    e.config.barge_in.pipeline_live_energy_threshold = 650
+    monkeypatch.setattr(engine_module, "PIPELINE_STT_SAMPLE_RATE_HZ", 8000)
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    e._apply_barge_in_action = Engine._apply_barge_in_action.__get__(e)
+    e.streaming_playback_manager.active_streams[s.call_id] = {
+        "stream_id": "s1",
+        "playback_type": "pipeline-tts",
+    }
+    await e.session_store.upsert_call(s)
+
+    for _ in range(30):
+        await e._audiosocket_handle_audio("ingress", biased_frame(600, 0))
+    e.streaming_playback_manager.stop_streaming_playback.assert_not_awaited()
+    assert queue.empty()
+
+    for _ in range(26):  # 520ms sustained speech at 700 RMS >= 650 threshold
+        await e._audiosocket_handle_audio("ingress", biased_frame(700, 0))
+    e.streaming_playback_manager.stop_streaming_playback.assert_awaited_once_with(s.call_id)
+    assert not queue.empty()
+
+
+def test_is_pipeline_barge_speech_passes_dc_centered_audio_to_vad(monkeypatch):
+    from src.engine import Engine
+
+    seen = []
+
+    class FakeVad:
+        def __init__(self, mode):
+            self.mode = mode
+
+        def is_speech(self, pcm, sample_rate):
+            seen.append(pcm)
+            return True
+
+    monkeypatch.setattr(engine_module, "WEBRTC_VAD_AVAILABLE", True)
+    monkeypatch.setattr(engine_module, "webrtcvad", SimpleNamespace(Vad=FakeVad))
+    s = SimpleNamespace(vad_state={"pipeline_live_turns": True})
+    pcm = struct.pack("<160h", *[int(-859 + 2000 * math.sin(2 * math.pi * 300 * i / 8000)) for i in range(160)])
+    raw_rms = audioop.rms(pcm, 2)
+    assert Engine._is_pipeline_barge_speech(s, pcm, 8000, raw_rms, 450) is True
+    assert len(seen) == 1
+    assert abs(audioop.avg(seen[0], 2)) <= 1
+
+
+@pytest.mark.asyncio
+async def test_adaptive_noise_floor_suppresses_steady_background_noise(monkeypatch):
+    e, s, queue = live_pipeline_playback(monkeypatch)
+    e.config.barge_in.pipeline_live_energy_threshold = 450
+    e.config.barge_in.pipeline_adaptive_noise_floor_enabled = True
+    e.config.barge_in.pipeline_adaptive_noise_floor_multiplier = 2.2
+    e.config.barge_in.pipeline_adaptive_noise_floor_max_threshold = 1800
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    e.streaming_playback_manager.active_streams[s.call_id] = {
+        "stream_id": "s1",
+        "playback_type": "pipeline-tts",
+    }
+    await e.session_store.upsert_call(s)
+
+    # The detector identifies the calibration sound as background.
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: False)
+    # Warm up noise floor during initial protection window at AC RMS 350 -> floor*2.2 = 770.
+    s.tts_started_ts = time.time()
+    for _ in range(12):
+        await e._audiosocket_handle_audio("ingress", biased_frame(350, 0))
+    assert s.vad_state["pipeline_noise_floor"].threshold(450) == 770
+    # Even if the detector now calls the same background speech, the energy gate holds.
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    # Exit protection window; steady 500 AC RMS noise is >= 450 base but < 770 adaptive threshold.
+    s.tts_started_ts = time.time() - 5.0
+    for _ in range(30):
+        await e._audiosocket_handle_audio("ingress", biased_frame(500, 0))
+    e._apply_barge_in_action.assert_not_awaited()
+    assert queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_farewell_barge_in_disabled_ignores_speech_during_farewell(monkeypatch):
+    e, s, queue = live_pipeline_playback(monkeypatch)
+    e.config.barge_in.pipeline_farewell_barge_in_enabled = False
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    e.streaming_playback_manager.active_streams[s.call_id] = {
+        "stream_id": "farewell-1",
+        "playback_type": "pipeline-tts-farewell",
+    }
+    await e.session_store.upsert_call(s)
+
+    for _ in range(30):
+        await e._audiosocket_handle_audio("ingress", biased_frame(1400, 0))
+    e._apply_barge_in_action.assert_not_awaited()
+    assert s.barge_in_candidate_ms == 0
+    assert queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_soft_finish_sentence_on_barge_forwards_preroll(monkeypatch):
+    import asyncio
+    from src.pipelines.live_turn import SpokenPart, SpokenPlayback
+
+    e, s, queue = live_pipeline_playback(monkeypatch)
+    e.config.barge_in.pipeline_live_energy_threshold = 650
+    e.config.barge_in.pipeline_live_finish_sentence_on_barge = True
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    monkeypatch.setattr(engine_module, "PIPELINE_STT_SAMPLE_RATE_HZ", 8000)
+    part = SpokenPart(
+        "جمله", source_bytes=320, converted_source_bytes=320, output_end=320,
+        complete=True, playback=SpokenPlayback(sent_bytes=160),
+    )
+    s.vad_state["pipeline_active_sentence"] = ("s1", part)
+    e.streaming_playback_manager.is_stream_active = lambda call, stream: stream == "s1"
+    barge_ev = asyncio.Event()
+    s.vad_state["pipeline_barge_event"] = barge_ev
+    e.streaming_playback_manager.active_streams[s.call_id] = {
+        "stream_id": "s1",
+        "playback_type": "pipeline-tts",
+    }
+    await e.session_store.upsert_call(s)
+
+    for _ in range(20):
+        await e._audiosocket_handle_audio("ingress", biased_frame(1200, 0))
+    assert barge_ev.is_set()
+    assert s.vad_state.get("pipeline_barge_soft_draining") is True
+    assert "pipeline_barge_preroll" not in s.vad_state
+    e._apply_barge_in_action.assert_not_awaited()
+    assert b"".join(queue.get_nowait() for _ in range(queue.qsize())) == biased_frame(1200, 0).payload * 20
+
+
+@pytest.mark.asyncio
+async def test_soft_barge_keeps_forwarding_during_playback_token_release(monkeypatch):
+    e, s, queue = live_pipeline_playback(monkeypatch)
+    await e.session_store.upsert_call(s)
+    monkeypatch.setattr(engine_module, "PIPELINE_STT_SAMPLE_RATE_HZ", 8000)
+    frame = biased_frame(1200, 0)
+    s.vad_state.update({
+        "pipeline_barge_started": s.tts_started_ts,
+        "pipeline_barge_soft_draining": True,
+    })
+    for _ in range(10):
+        await e._audiosocket_handle_audio("ingress", frame)
+    s.audio_capture_enabled = True  # Simulate playback ungating before the dialog's handoff.
+    for _ in range(10):
+        await e._audiosocket_handle_audio("ingress", frame)
+    e._apply_barge_in_action.assert_not_awaited()
+    assert b"".join(queue.get_nowait() for _ in range(queue.qsize())) == frame.payload * 20
+    assert s.vad_state["pipeline_barge_soft_draining"]
+    assert "pipeline_barge_preroll" not in s.vad_state
+
+
+@pytest.mark.asyncio
+async def test_typing_interrupts_immediately_with_finish_sentence_enabled(monkeypatch):
+    e, s, queue = live_pipeline_playback(monkeypatch)
+    e.config.barge_in.pipeline_live_energy_threshold = 650
+    e.config.barge_in.pipeline_live_finish_sentence_on_barge = True
+    monkeypatch.setattr(engine_module, "PIPELINE_STT_SAMPLE_RATE_HZ", 8000)
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    e.streaming_playback_manager.active_streams[s.call_id] = {
+        "stream_id": "typing", "playback_type": "pipeline-tts",
+    }
+    await e.session_store.upsert_call(s)
+
+    frame = biased_frame(1200, 0)
+    for _ in range(20):
+        await e._audiosocket_handle_audio("ingress", frame)
+
+    e._apply_barge_in_action.assert_awaited_once()
+    assert "pipeline_barge_soft_draining" not in s.vad_state
+    assert b"".join(queue.get_nowait() for _ in range(queue.qsize())) == frame.payload * 20
+
+
+@pytest.mark.asyncio
+async def test_noise_calibration_does_not_train_on_early_caller_speech(monkeypatch):
+    e, s, _ = live_pipeline_playback(monkeypatch)
+    e.config.barge_in.pipeline_live_energy_threshold = 450
+    e.config.barge_in.pipeline_adaptive_noise_floor_enabled = True
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    await e.session_store.upsert_call(s)
+
+    s.tts_started_ts = time.time()
+    for rms in (400, 700):
+        for _ in range(12):
+            await e._audiosocket_handle_audio("ingress", biased_frame(rms, 0))
+    floor = s.vad_state["pipeline_noise_floor"]
+    assert floor.threshold(450) == 450
+
+    s.tts_started_ts = time.time() - 3
+    for _ in range(30):
+        await e._audiosocket_handle_audio("ingress", biased_frame(700, 0))
+    e._apply_barge_in_action.assert_awaited_once()
+    assert floor.threshold(450) == 450
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_talkdetect_respects_farewell_barge_setting(monkeypatch, enabled):
+    e, s, _ = live_pipeline_playback(monkeypatch)
+    e.config.barge_in.pipeline_farewell_barge_in_enabled = enabled
+    s.tts_started_ts = time.time() - 4.0
+    e.streaming_playback_manager.active_streams[s.call_id] = {
+        "stream_id": "farewell", "playback_type": "pipeline-tts-farewell",
+    }
+    e._no_input_note_activity = AsyncMock()
+    await e.session_store.upsert_call(s)
+
+    await e._handle_channel_talking_started({"channel": {"id": s.caller_channel_id}})
+
+    assert e._apply_barge_in_action.await_count == int(enabled)
+
+
+@pytest.mark.asyncio
+async def test_stt_wait_cue_keeps_silence_clock_and_forwards_a_resumed_onset(monkeypatch):
+    import asyncio
+
+    e, s, queue = live_pipeline_playback(monkeypatch)
+    monkeypatch.setattr(engine_module, "PIPELINE_STT_SAMPLE_RATE_HZ", 8000)
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", lambda *_: True)
+    cue = {"speech": b"", "cancelled": asyncio.Event()}
+    s.vad_state["pipeline_stt_cue"] = cue
+    e.streaming_playback_manager.active_streams[s.call_id] = {
+        "stream_id": "cue", "playback_type": "pipeline-stt-ack",
+    }
+    await e.session_store.upsert_call(s)
+
+    noise = biased_frame(120, 0)
+    await e._audiosocket_handle_audio("ingress", noise)
+    assert queue.get_nowait() == bytes(len(noise.payload))
+    e._apply_barge_in_action.assert_not_awaited()
+
+    speech = biased_frame(1000, 0)
+    for _ in range(2):
+        await e._audiosocket_handle_audio("ingress", speech)
+        assert queue.get_nowait() == bytes(len(speech.payload))
+    await e._audiosocket_handle_audio("ingress", speech)
+
+    e._apply_barge_in_action.assert_awaited_once()
+    assert cue["cancelled"].is_set()
+    assert queue.get_nowait() == speech.payload * 3
+
+
+@pytest.mark.asyncio
+async def test_live_barge_checks_each_frame_once_and_does_not_veto_by_speaker_by_default(monkeypatch):
+    from src.config import BargeInConfig
+
+    e, s, _ = live_pipeline_playback(monkeypatch)
+    assert BargeInConfig().pipeline_live_pvad_enabled is False
+    s.vad_state["pipeline_voice_profile"] = SimpleNamespace(
+        enrolled=True, is_third_party=Mock(return_value=True),
+    )
+    e.config.barge_in.pipeline_adaptive_noise_floor_enabled = False
+    e.config.barge_in.pipeline_live_energy_threshold = 650
+    confirm = Mock(return_value=True)
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", confirm)
+    await e.session_store.upsert_call(s)
+
+    for _ in range(16):
+        await e._audiosocket_handle_audio("ingress", biased_frame(1200, 0))
+
+    assert confirm.call_count == 16
+    s.vad_state["pipeline_voice_profile"].is_third_party.assert_not_called()
+    e._apply_barge_in_action.assert_awaited_once()

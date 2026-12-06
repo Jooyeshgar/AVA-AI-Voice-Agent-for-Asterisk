@@ -519,3 +519,168 @@ async def test_openai_llm_stream_remembers_an_index_first_seen_on_a_known_id(int
     if interleave_other_call:
         expected.append(("call_b", "hangup_call", {}))
     assert [(c["id"], c["name"], c["parameters"]) for c in calls] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoded", [False, True])
+async def test_qwen_markup_is_removed_before_streaming_words(encoded):
+    opening, closing = ("&lt;tool_call&gt;", "&lt;/tool_call&gt;") if encoded else ("<tool_call>", "</tool_call>")
+    raw = f'بله، {opening}search({{"query":"آزمایشی"}}){closing} در خدمتم.'
+    events = [{"choices": [{"delta": {"content": char}}]} for char in raw]
+    cfg = _build_app_config()
+    fake = _FakeStreamingSession(_SSEStream(events))
+    adapter = OpenAILLMAdapter(
+        "openai_llm", cfg, OpenAIProviderConfig(**cfg.providers["openai"]),
+        {"strip_tool_call_markup": True}, session_factory=lambda: fake,
+    )
+    chunks = [chunk async for chunk in adapter.generate_stream("test", "سلام", {}, {})]
+    assert "".join(chunks) == "بله،  در خدمتم."
+    assert adapter._pending_tool_calls_by_call["test"] == []
+    assert "structured tool_calls field" in fake.requests[0]["json"]["messages"][0]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("transcript, expected", [
+    ("ممنون، خداحافظ.", "خداحافظ، روز خوبی داشته باشید."),
+    ("قیمت دستگاه جوش چقدره؟", ""),
+])
+async def test_qwen_textual_hangup_only_returns_safe_farewell(streaming, transcript, expected):
+    raw = '<tool_call>hangup_call({"farewell_message":"خداحافظ، روز خوبی داشته باشید."})</tool_call>'
+    cfg = _build_app_config()
+    if streaming:
+        content = _SSEStream([{"choices": [{"delta": {"content": char}}]} for char in raw])
+        fake = _FakeStreamingSession(content)
+    else:
+        fake = _FakeSession(json.dumps({"choices": [{"message": {"content": raw}}]}).encode("utf-8"))
+    adapter = OpenAILLMAdapter(
+        "openai_llm", cfg, OpenAIProviderConfig(**cfg.providers["openai"]),
+        {"strip_tool_call_markup": True}, session_factory=lambda: fake,
+    )
+    if streaming:
+        assert "".join([chunk async for chunk in adapter.generate_stream("test", transcript, {}, {})]) == expected
+        assert adapter._pending_tool_calls_by_call["test"] == []
+    else:
+        response = await adapter.generate("test", transcript, {}, {})
+        assert response.text == expected
+        assert not response.tool_calls
+
+
+@pytest.mark.asyncio
+async def test_qwen_unclosed_markup_keeps_native_streaming_tool():
+    events = [
+        {"choices": [{"delta": {"content": "<tool_call>hangup_call("}}]},
+        {"choices": [{"delta": {"tool_calls": [{
+            "index": 0, "id": "native",
+            "function": {"name": "hangup_call", "arguments": '{"farewell_message":"خداحافظ."}'},
+        }]}}]},
+    ]
+    cfg = _build_app_config()
+    adapter = OpenAILLMAdapter(
+        "openai_llm", cfg, OpenAIProviderConfig(**cfg.providers["openai"]),
+        {"strip_tool_call_markup": True}, session_factory=lambda: _FakeStreamingSession(_SSEStream(events)),
+    )
+    chunks = [chunk async for chunk in adapter.generate_stream("test", "خداحافظ", {}, {})]
+    assert not chunks
+    assert adapter._pending_tool_calls_by_call["test"][0]["id"] == "native"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("winner", ["jev", "luna", "ambiguous", "search"])
+async def test_jev_quick_faq_races_normal_response_and_keeps_fallback(winner):
+    cfg = _build_app_config()
+    adapter = OpenAILLMAdapter(
+        "openai_llm", cfg, OpenAIProviderConfig(**cfg.providers["openai"]),
+        {"jev_fast_faq": {"replies": {"company_name": {"text": "اسم مجموعه‌مون جویشگره."}}}},
+    )
+    regular_cancelled = asyncio.Event()
+    decision_cancelled = asyncio.Event()
+    decision_started = asyncio.Event()
+
+    async def regular(*_args):
+        try:
+            if winner in ("jev", "ambiguous"):
+                await asyncio.sleep(.03)
+            yield "روند "
+            yield "عادی"
+        except asyncio.CancelledError:
+            regular_cancelled.set()
+            raise
+
+    async def decide(*_args):
+        decision_started.set()
+        try:
+            if winner == "luna":
+                await asyncio.sleep(.2)
+            return "" if winner == "ambiguous" else "اسم مجموعه‌مون جویشگره."
+        except asyncio.CancelledError:
+            decision_cancelled.set()
+            raise
+
+    adapter._generate_regular_stream = regular
+    adapter._choose_jev_faq = decide
+    question = "شماره فروشندهٔ جویشگر چنده؟" if winner == "search" else "اسم شرکتتون چیه؟"
+    spoken = "".join([chunk async for chunk in adapter.generate_stream("test", question, {}, {})])
+    if winner == "jev":
+        assert spoken == "اسم مجموعه‌مون جویشگره." and regular_cancelled.is_set()
+        assert adapter._pending_tool_calls_by_call["test"] == []
+    else:
+        assert spoken == "روند عادی"
+    if winner == "luna":
+        assert decision_cancelled.is_set()
+    if winner == "search":
+        assert not decision_started.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("text", ["قیمت <", "سلام &", "بخش < ۱۰۰"])
+async def test_chat_tool_markup_filter_flush_preserves_trailing_prefix(streaming, text):
+    cfg = _build_app_config()
+    if streaming:
+        content = _SSEStream([{"choices": [{"delta": {"content": ch}}]} for ch in text])
+        fake = _FakeStreamingSession(content)
+    else:
+        fake = _FakeSession(json.dumps({"choices": [{"message": {"content": text}}]}).encode("utf-8"))
+    adapter = OpenAILLMAdapter(
+        "openai_llm",
+        cfg,
+        OpenAIProviderConfig(**cfg.providers["openai"]),
+        {"strip_tool_call_markup": True},
+        session_factory=lambda: fake,
+    )
+    if streaming:
+        out = "".join([chunk async for chunk in adapter.generate_stream("test", "سلام", {}, {})])
+    else:
+        res = await adapter.generate("test", "سلام", {}, {})
+        out = res.text
+    assert out == text
+
+
+@pytest.mark.asyncio
+async def test_openai_stt_logs_empty_at_debug_and_text_at_info(monkeypatch):
+    from unittest.mock import Mock
+    import src.pipelines.openai as openai_mod
+
+    app_config = _build_app_config()
+    provider_config = OpenAIProviderConfig(**app_config.providers["openai"])
+    log = Mock()
+    monkeypatch.setattr(openai_mod, "logger", log)
+
+    empty_session = _FakeSession(json.dumps({"text": ""}).encode("utf-8"))
+    adapter = OpenAISTTAdapter(
+        "openai_stt",
+        app_config,
+        provider_config,
+        {},
+        session_factory=lambda: empty_session,
+    )
+    await adapter.start()
+    assert await adapter.transcribe("c1", b"\x00\x10" * 160, 16000, {}) == ""
+    assert any(c.args and c.args[0] == "OpenAI STT transcript received" for c in log.debug.call_args_list)
+    assert not any(c.args and c.args[0] == "OpenAI STT transcript received" for c in log.info.call_args_list)
+
+    log.reset_mock()
+    adapter._session = _FakeSession(json.dumps({"text": "سلام"}).encode("utf-8"))
+    assert await adapter.transcribe("c1", b"\x00\x10" * 160, 16000, {}) == "سلام"
+    assert any(c.args and c.args[0] == "OpenAI STT transcript received" for c in log.info.call_args_list)

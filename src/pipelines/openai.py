@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import json
+import re
 import time
 import uuid
 import wave
+from contextlib import aclosing
 from io import BytesIO
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Optional
@@ -32,10 +35,15 @@ from ..config import AppConfig, OpenAIProviderConfig, resolve_openai_tts_transpo
 from ..utils.provider_catalog import provider_default
 from ..logging_config import get_logger
 from .base import LLMComponent, STTComponent, TTSComponent, LLMResponse
+from .jev_routes import ASK, FAQS, SUPPLIERS, ask_candidate, normalize, search_candidate
 from .openai_realtime_tts import RealtimeTTSPool
 from ..tools.registry import tool_registry
+from ..tools.telephony.hangup_policy import text_contains_end_call_intent
 
 logger = get_logger(__name__)
+_JEV_DECISIONS_URL_VAR: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "jev_decisions_url", default=None
+)
 
 
 # Shared helpers -----------------------------------------------------------------
@@ -172,6 +180,8 @@ class OpenAISTTAdapter(STTComponent):
         self._session_factory = session_factory
         self._session: Optional[aiohttp.ClientSession] = None
         self._default_timeout = float(self._pipeline_defaults.get("request_timeout_sec", provider_config.response_timeout_sec))
+        self._last_partial_by_call: Dict[str, str] = {}
+        self._pending_final_calls: set[str] = set()
 
     async def start(self) -> None:
         logger.debug(
@@ -184,12 +194,21 @@ class OpenAISTTAdapter(STTComponent):
         if self._session and not self._session.closed:
             await self._session.close()
         self._session = None
+        self._last_partial_by_call.clear()
+        self._pending_final_calls.clear()
 
     async def open_call(self, call_id: str, options: Dict[str, Any]) -> None:
         await self._ensure_session()
 
     async def close_call(self, call_id: str) -> None:
-        return
+        self._last_partial_by_call.pop(call_id, None)
+        self._pending_final_calls.discard(call_id)
+
+    def has_pending_final(self, call_id: str) -> bool:
+        return call_id in self._pending_final_calls
+
+    def pop_partial(self, call_id: str) -> str:
+        return self._last_partial_by_call.pop(call_id, "")
 
     async def validate_connectivity(self, options: Dict[str, Any]) -> Dict[str, Any]:
         # The base validator expects URLs/credentials in the options dict. For OpenAI modular providers
@@ -299,6 +318,8 @@ class OpenAISTTAdapter(STTComponent):
             "Authorization": f"Bearer {api_key}",
             "User-Agent": "Asterisk-AI-Voice-Agent/1.0",
         }
+        if call_id:
+            headers["X-Call-ID"] = str(call_id)
 
         url = merged["stt_base_url"]
         timeout_sec = float(merged.get("request_timeout_sec", self._default_timeout))
@@ -346,8 +367,23 @@ class OpenAISTTAdapter(STTComponent):
         if status >= 400:
             raise RuntimeError(f"OpenAI STT request failed (status {status}): {(body_text or '')[:256]}")
 
-        transcript = self._parse_transcript(body, response_format=merged.get("response_format") or "json")
-        logger.info(
+        resp_fmt = (merged.get("response_format") or "json").lower()
+        transcript = self._parse_transcript(body, response_format=resp_fmt)
+        self._pending_final_calls.discard(call_id)
+        if transcript:
+            self._last_partial_by_call.pop(call_id, None)
+        elif resp_fmt == "json":
+            try:
+                payload_json = json.loads(body.decode("utf-8"))
+                if isinstance(payload_json, dict) and payload_json.get("stt_pending") is True:
+                    self._pending_final_calls.add(call_id)
+                partial = payload_json.get("partial") if isinstance(payload_json, dict) else None
+                if isinstance(partial, str) and partial.strip():
+                    self._last_partial_by_call[call_id] = partial.strip()
+            except Exception:
+                pass
+        log_fn = logger.info if transcript else logger.debug
+        log_fn(
             "OpenAI STT transcript received",
             call_id=call_id,
             request_id=request_id,
@@ -417,6 +453,82 @@ def _pcm16le_to_wav(audio_pcm16: bytes, sample_rate_hz: int) -> bytes:
 # Milestone7: OpenAI Chat/Reatime LLM Adapter ------------------------------------
 
 
+_TOOL_OPEN_TAGS = ("<tool_call>", "&lt;tool_call&gt;")
+_TOOL_CLOSE_TAGS = ("</tool_call>", "&lt;/tool_call&gt;")
+_ALL_TOOL_TAGS = _TOOL_OPEN_TAGS + _TOOL_CLOSE_TAGS
+_TOOL_MARKUP = re.compile("|".join(map(re.escape, _ALL_TOOL_TAGS)), re.IGNORECASE)
+_TOOL_CLOSE_MARKUP = re.compile("|".join(map(re.escape, _TOOL_CLOSE_TAGS)), re.IGNORECASE)
+_TEXTUAL_HANGUP = re.compile(r"^\s*hangup_call\s*\(", re.IGNORECASE)
+
+
+class _ChatToolMarkupFilter:
+    """Drop textual tool blocks before streamed text reaches sentence splitting."""
+
+    def __init__(self) -> None:
+        self._pending = ""
+        self._inside = False
+        self._tool_prefix = ""
+        self.saw_hangup = False
+        self.has_text = False
+
+    def _note_tool_body(self, text: str) -> None:
+        self._tool_prefix += text[: max(0, 96 - len(self._tool_prefix))]
+        self.saw_hangup |= bool(_TEXTUAL_HANGUP.match(self._tool_prefix))
+
+    def feed(self, chunk: str) -> str:
+        text = self._pending + chunk
+        self._pending = ""
+        spoken = []
+        while text:
+            pattern = _TOOL_CLOSE_MARKUP if self._inside else _TOOL_MARKUP
+            match = pattern.search(text)
+            if match is None:
+                # Keep only a possible partial marker across stream chunks.
+                tags = _TOOL_CLOSE_TAGS if self._inside else _ALL_TOOL_TAGS
+                lower = text.lower()
+                for length in range(min(len(text), max(map(len, tags)) - 1), 0, -1):
+                    if any(tag.startswith(lower[-length:]) for tag in tags):
+                        self._pending = text[-length:]
+                        text = text[:-length]
+                        break
+                if self._inside:
+                    self._note_tool_body(text)
+                else:
+                    spoken.append(text)
+                break
+            before = text[:match.start()]
+            if self._inside:
+                self._note_tool_body(before)
+                self._inside = False
+            else:
+                spoken.append(before)
+                self._inside = match.group().lower() in _TOOL_OPEN_TAGS
+                self._tool_prefix = ""
+            text = text[match.end():]
+        result = "".join(spoken)
+        self.has_text |= bool(result.strip())
+        return result
+
+    def flush(self) -> str:
+        if not self._pending:
+            return ""
+        tail = self._pending
+        self._pending = ""
+        if self._inside:
+            self._note_tool_body(tail)
+            return ""
+        self.has_text |= bool(tail.strip())
+        return tail
+
+    def farewell_if_needed(self, transcript: str) -> str:
+        # Return voice text only. The engine owns call termination and checks caller intent.
+        if self.saw_hangup and not self.has_text and text_contains_end_call_intent(
+            transcript, ("خداحافظ", "خدا نگهدار", "خدانگهدار", "goodbye", "bye", "hang up")
+        ):
+            return "خداحافظ، روز خوبی داشته باشید."
+        return ""
+
+
 class OpenAILLMAdapter(LLMComponent):
     """# Milestone7: OpenAI LLM adapter supporting Chat Completions and Realtime."""
 
@@ -440,6 +552,7 @@ class OpenAILLMAdapter(LLMComponent):
         self._session: Optional[aiohttp.ClientSession] = None
         self._default_timeout = float(self._pipeline_defaults.get("response_timeout_sec", provider_config.response_timeout_sec))
         self._pending_tool_calls_by_call: dict = {}
+        self._jev_prefetch_tasks: dict = {}
 
     async def start(self) -> None:
         logger.debug(
@@ -448,7 +561,16 @@ class OpenAILLMAdapter(LLMComponent):
             default_model=self._provider_defaults.chat_model,
         )
 
+    def clear_jev_prefetch(self, call_id: str) -> None:
+        entry = self._jev_prefetch_tasks.pop(call_id, None)
+        if entry is not None:
+            task = entry[3]
+            if task is not None and not task.done():
+                task.cancel()
+
     async def stop(self) -> None:
+        for cid in list(self._jev_prefetch_tasks.keys()):
+            self.clear_jev_prefetch(cid)
         if self._session and not self._session.closed:
             await self._session.close()
         self._session = None
@@ -559,8 +681,13 @@ class OpenAILLMAdapter(LLMComponent):
                         return ""
 
                     message = choices[0].get("message") or {}
-                    content = message.get("content", "")
+                    content = message.get("content", "") or ""
                     tool_calls = message.get("tool_calls") or []
+                    if merged["strip_tool_call_markup"]:
+                        markup = _ChatToolMarkupFilter()
+                        content = markup.feed(content) + markup.flush()
+                        if not tool_calls:
+                            content += markup.farewell_if_needed(transcript)
                     
                     # Log response
                     log_ctx = {
@@ -666,7 +793,380 @@ class OpenAILLMAdapter(LLMComponent):
             await websocket.close()
         return ""
 
+    @staticmethod
+    def _is_jev_faq_candidate(transcript: str) -> bool:
+        text = transcript.strip().replace("\u200c", " ").translate(str.maketrans("يكى", "یکی"))
+        if not text or len(text) > 140 or len(text.split()) > 18 or any(ch.isdigit() for ch in text):
+            return False
+        if re.search(r"فروشنده|قیمت|ایمیل|موبایل|ثبت.?نام|خداحافظ|https?://|@", text):
+            return False
+        if "شماره" in text and not re.search(r"شماره\s*(?:تماس|تلفن|پشتیبانی|شرکت|مجموعه|جویشگر)", text):
+            return False
+        if len(text.split()) <= 6 and re.fullmatch(
+            r"(?:(?:ببخشید\s+)?(?:سلام|الو)(?:\s+(?:سلام|الو|علیکم|وقت(?:تون)?\s+بخیر|خسته\s+نباشید|روز\s+بخیر))?|"
+            r"وقت(?:تون)?\s+بخیر|خسته\s+نباشید|روز\s+بخیر)",
+            text,
+        ):
+            return True
+        return bool(re.search(
+            r"جویشگر|اسم.{0,20}(?:شرکت|مجموعه)|اسمتون|با کجا تماس|شما چیکار|شماره\s*(?:تماس|تلفن|پشتیبانی|شرکت|مجموعه)|تلفن\s*(?:تماس|پشتیبانی|شرکت|مجموعه|تون)|آدرس\s*سایت|وب.?سایت|سایتتون",
+            text,
+        ))
+
+    @staticmethod
+    def _is_jev_farewell_candidate(transcript: str) -> bool:
+        if len(transcript.strip()) > 100 or "?" in transcript or "؟" in transcript:
+            return False
+        text = normalize(transcript)
+        if not text or len(text.split()) > 14 or any(ch.isdigit() for ch in text):
+            return False
+        if re.search(r"\b(?:آیا|یا نه)\b", text):
+            return False
+        return text == "فعلا" or bool(re.search(
+            r"\b(?:خدا *حافظ|خدافظ|خدا *نگه *دار|بدرود|به امید دیدار|مزاحم *نمی *شم|"
+            r"کاری *ندارم|سوالی *ندارم|امری *نیست|همین *بود|روز *خوش)\b",
+            text,
+        ))
+
+    @staticmethod
+    def _tool_supports_arg(allowed: list[dict], tool_name: str, arg_name: str | None = None) -> bool:
+        for schema in allowed:
+            function = schema.get("function") or {}
+            if function.get("name") != tool_name:
+                continue
+            if arg_name is None:
+                return True
+            params = function.get("parameters") or {}
+            if (
+                (params.get("properties") or {}).get(arg_name, {}).get("type") == "string"
+                and set(params.get("required") or []) <= {arg_name}
+            ):
+                return True
+        return False
+
+    async def _choose_jev_faq(
+        self, transcript: str, api_key: str, replies: dict, candidate: tuple[str, str] | None = None,
+    ) -> str | dict:
+        # Search queries are extracted locally and used only when Jev agrees on the route.
+        default_cfg = self._pipeline_defaults.get("jev_fast_faq")
+        decisions_url = (
+            _JEV_DECISIONS_URL_VAR.get()
+            or (default_cfg.get("decisions_url") if isinstance(default_cfg, dict) else None)
+            or "https://openrouter.ai/api/alpha/decisions"
+        )
+        is_local_proxy = decisions_url.startswith(("http://127.0.0.1", "http://localhost"))
+        if not is_local_proxy and (not isinstance(api_key, str) or not api_key.startswith("sk-or-")):
+            return ""
+        criteria = {
+            "greeting": "Only a simple greeting like سلام, الو, وقت بخیر, خسته نباشید with no product inquiry or other question.",
+            "company_name": "Only asks for the name of the business they just called (the service is Jooyeshgar).",
+            "about_jooyeshgar": "Only asks what Jooyeshgar is or what Jooyeshgar does in general.",
+            "contact_info": "Only asks for Jooyeshgar's own phone number, support contact number, or website address.",
+            "supplier": "The caller is asking whether a product is available, what types of a product you have, correcting a product name they meant, or wants a supplier/seller for a product (even short technical/industrial names like کتراک or کانکتور, or with minor Persian speech-to-text typos).",
+            "faq": "The caller only asks how to do something on Jooyeshgar, such as registering an account or listing a product.",
+            "farewell": (
+                "The caller clearly ends the call with no remaining question or request. "
+                "Examples include خداحافظ, خدافظ, خدا نگهدار, بدرود, and به امید دیدار."
+            ),
+            "other": "Any other or mixed intent, such as exact stock or price, seller phone number, account-specific help, pure greeting with no product request, or broken fragment with no product.",
+        }
+        if candidate and candidate[0] == ASK:
+            criteria["ask"] = "The caller asks about Jooyeshgar services, membership, pricing/plans, buy offers, or selling on Jooyeshgar."
+        payload = {
+            "model": "typesafe/jev-1.14",
+            "state": transcript,
+            "questions": {"route": {
+                "type": "choice",
+                "instructions": "Identify the sole intent of this Persian phone caller at Jooyeshgar. Select other if ambiguous or if it combines intents.",
+                "criteria": criteria,
+            }},
+        }
+        try:
+            async with asyncio.timeout(2.2):
+                await self._ensure_session()
+                assert self._session is not None
+                async with self._session.post(
+                    decisions_url,
+                    json=payload, headers={"Authorization": f"Bearer {api_key}"},
+                    allow_redirects=False,
+                ) as response:
+                    if response.status != 200:
+                        return ""
+                    result = (await response.json())["answers"]["route"]
+                    choice = result["choice"]
+                    probability = result["probabilities"][choice]
+        except (aiohttp.ClientError, TimeoutError, ValueError, TypeError, KeyError):
+            return ""
+        logger.info(
+            "Pipeline Jev decision",
+            choice=choice,
+            probability=probability,
+            candidate=candidate[0] if candidate else None,
+        )
+        if type(probability) not in (int, float) or not 0 <= probability <= 1:
+            return ""
+        if candidate:
+            tool, query = candidate
+            if (tool, choice) in ((SUPPLIERS, "supplier"), (FAQS, "faq")) and probability >= 0.50:
+                return {
+                    "id": f"call_{uuid.uuid4().hex}", "name": tool,
+                    "parameters": {"query": query}, "type": "function",
+                    "origin": "jev_quick_search",
+                }
+            if (tool, choice) == (ASK, "ask") and probability >= 0.80:
+                return {
+                    "id": f"call_{uuid.uuid4().hex}", "name": ASK,
+                    "parameters": {"question": query}, "type": "function",
+                    "origin": "jev_quick_search",
+                }
+            if (tool, choice) == ("farewell", "farewell") and probability >= 0.88:
+                return {
+                    "id": f"call_{uuid.uuid4().hex}", "name": "hangup_call",
+                    "parameters": {}, "type": "function",
+                    "origin": "jev_quick_farewell",
+                }
+            return ""
+        reply = replies.get(choice) if isinstance(replies, dict) else None
+        if (
+            choice in ("company_name", "about_jooyeshgar", "contact_info", "greeting")
+            and probability >= 0.78
+            and isinstance(reply, dict)
+            and isinstance(reply.get("text"), str)
+        ):
+            return reply["text"]
+        return ""
+
+    async def classify_jev_overlap(
+        self,
+        assistant_text: str,
+        caller_text: str,
+        api_key: str,
+        *,
+        decisions_url: Optional[str] = None,
+    ) -> tuple[str, float]:
+        """Semantic disambiguation of caller speech that interrupted assistant TTS."""
+        if not caller_text or not caller_text.strip():
+            return "", 0.0
+        default_cfg = self._pipeline_defaults.get("jev_fast_faq")
+        url = (
+            (decisions_url.strip() if isinstance(decisions_url, str) and decisions_url.strip() else None)
+            or (default_cfg.get("decisions_url") if isinstance(default_cfg, dict) else None)
+            or "https://openrouter.ai/api/alpha/decisions"
+        )
+        is_local_proxy = url.startswith(("http://127.0.0.1", "http://localhost"))
+        if not is_local_proxy and (not isinstance(api_key, str) or not api_key.startswith("sk-or-")):
+            return "", 0.0
+        state_text = (
+            f"Assistant speaking: {(assistant_text or '').strip()[:220]}\n"
+            f"Caller overlap: {caller_text.strip()[:220]}"
+        )
+        payload = {
+            "model": "typesafe/jev-1.14",
+            "state": state_text,
+            "questions": {
+                "overlap": {
+                    "type": "choice",
+                    "instructions": "Classify the caller overlapping speech while the Persian phone assistant is speaking.",
+                    "criteria": {
+                        "backchannel": "Short listener acknowledgement such as اوهوم، بله، آها، باشه، درسته showing they are listening.",
+                        "floor_claim": "Caller wants to interrupt, ask a question, give a new request, or correct/repair what the assistant is saying.",
+                        "pause_request": "Caller explicitly asks the assistant to wait or pause briefly (صبر کن، یه لحظه، وایسا).",
+                        "third_party": "Speech directed at another person in the room, background conversation, TV, or off-topic noise not addressed to the phone assistant.",
+                    },
+                }
+            },
+        }
+        try:
+            async with asyncio.timeout(1.2):
+                await self._ensure_session()
+                assert self._session is not None
+                headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+                async with self._session.post(url, json=payload, headers=headers) as resp:
+                    if resp.status != 200:
+                        return "", 0.0
+                    data = await resp.json()
+        except Exception as exc:
+            logger.debug("Pipeline Jev overlap lookup skipped", error=str(exc) or type(exc).__name__)
+            return "", 0.0
+        answer = ((data.get("answers") or {}).get("overlap") or {}) if isinstance(data, dict) else {}
+        choice = str(answer.get("choice") or "")
+        prob = (answer.get("probabilities") or {}).get(choice, 0.0)
+        if type(prob) not in (int, float):
+            prob = 0.0
+        logger.info("Pipeline Jev overlap decision", choice=choice, probability=prob)
+        return choice, float(prob)
+
+    def _resolve_jev_candidate(
+        self,
+        transcript: str,
+        options: Dict[str, Any],
+        allowed: list[dict] | None = None,
+    ) -> tuple[dict | None, dict, tuple[str, str] | None]:
+        config = (options or {}).get("jev_fast_faq", self._pipeline_defaults.get("jev_fast_faq"))
+        replies = config.get("replies") if isinstance(config, dict) and isinstance(config.get("replies"), dict) else {}
+        if not isinstance(config, dict):
+            return None, replies, None
+        candidate = None
+        if config.get("search") is True:
+            candidate = search_candidate(transcript, catalog_aliases=config.get("catalog_aliases") is True)
+        if candidate and candidate[0] == "clarify_product":
+            return config, replies, candidate
+        if allowed is None and (candidate or config.get("ask") is True or config.get("farewell") is True):
+            allowed = self._in_call_tool_schemas(self._compose_options(options), tool_registry)
+        if candidate and not self._tool_supports_arg(allowed or [], candidate[0], "query"):
+            candidate = None
+        if not candidate and config.get("ask") is True:
+            ask_q = ask_candidate(transcript)
+            if ask_q and self._tool_supports_arg(allowed or [], ASK, "question"):
+                candidate = (ASK, ask_q)
+        if not candidate and config.get("farewell") is True:
+            if self._is_jev_farewell_candidate(transcript) and self._tool_supports_arg(allowed or [], "hangup_call"):
+                candidate = ("farewell", "")
+        return config, replies, candidate
+
+    def prefetch_jev_decision(
+        self,
+        call_id: str,
+        partial: str,
+        options: Dict[str, Any],
+        allowed: list[dict] | None = None,
+    ) -> bool:
+        """Speculatively warm JEV decision during STT pause before Gemini final arrives."""
+        if not partial or not partial.strip():
+            return False
+        config, replies, candidate = self._resolve_jev_candidate(partial, options, allowed)
+        if not isinstance(config, dict) or (candidate and candidate[0] == "clarify_product"):
+            return False
+        if not (candidate or (replies and self._is_jev_faq_candidate(partial))):
+            return False
+        from .jev_routes import normalize as _jev_norm
+
+        norm_p = _jev_norm(partial)
+        prev = self._jev_prefetch_tasks.get(call_id)
+        if prev is not None:
+            prev_norm, prev_cand, prev_ts, prev_task = prev
+            if prev_norm == norm_p and prev_cand == candidate and (time.monotonic() - prev_ts) <= 6.0:
+                return False
+            if prev_task is not None and not prev_task.done():
+                prev_task.cancel()
+        api_key = self._compose_options(options).get("api_key", "")
+        cfg_url = config.get("decisions_url")
+        resolved_url = cfg_url.strip() if isinstance(cfg_url, str) and cfg_url.strip() else None
+        url_token = _JEV_DECISIONS_URL_VAR.set(resolved_url)
+        try:
+            task = asyncio.create_task(self._choose_jev_faq(partial, api_key, replies, candidate))
+        finally:
+            _JEV_DECISIONS_URL_VAR.reset(url_token)
+        self._jev_prefetch_tasks[call_id] = (norm_p, candidate, time.monotonic(), task)
+        logger.debug("Pipeline Jev speculative prefetch launched", call_id=call_id, candidate=candidate[0] if candidate else "faq")
+        return True
+
+    def _pop_matching_jev_prefetch(
+        self,
+        call_id: str,
+        transcript: str,
+        candidate: tuple[str, str] | None,
+    ) -> asyncio.Task | None:
+        entry = self._jev_prefetch_tasks.pop(call_id, None)
+        if entry is None:
+            return None
+        prev_norm, prev_cand, prev_ts, task = entry
+        if task is None or (time.monotonic() - prev_ts) > 6.0 or prev_cand != candidate:
+            if task is not None and not task.done():
+                task.cancel()
+            return None
+        from .jev_routes import normalize as _jev_norm
+
+        cur_norm = _jev_norm(transcript)
+        if cur_norm != prev_norm:
+            s1, s2 = set(prev_norm.split()), set(cur_norm.split())
+            if not s1 or not s2 or (len(s1 & s2) / max(len(s1 | s2), 1)) < 0.85:
+                if not task.done():
+                    task.cancel()
+                return None
+        return task
+
     async def generate_stream(
+        self,
+        call_id: str,
+        transcript: str,
+        context: Dict[str, Any],
+        options: Dict[str, Any],
+    ) -> AsyncIterator[str]:
+        normal_stream = self._generate_regular_stream(call_id, transcript, context, options)
+        config = (options or {}).get("jev_fast_faq", self._pipeline_defaults.get("jev_fast_faq"))
+        replies = config.get("replies") if isinstance(config, dict) and isinstance(config.get("replies"), dict) else {}
+        candidate = None
+        if isinstance(config, dict) and config.get("search") is True:
+            candidate = search_candidate(transcript, catalog_aliases=config.get("catalog_aliases") is True)
+        if candidate and candidate[0] == "clarify_product":
+            self._pending_tool_calls_by_call[call_id] = []
+            yield "اسم کامل یا نوع محصول رو می‌فرمایید؟"
+            return
+        allowed = None
+        if candidate or (isinstance(config, dict) and (config.get("ask") is True or config.get("farewell") is True)):
+            allowed = self._in_call_tool_schemas(self._compose_options(options), tool_registry)
+        if candidate:
+            if not self._tool_supports_arg(allowed or [], candidate[0], "query"):
+                candidate = None
+        if not candidate and isinstance(config, dict) and config.get("ask") is True:
+            ask_q = ask_candidate(transcript)
+            if ask_q and self._tool_supports_arg(allowed or [], ASK, "question"):
+                candidate = (ASK, ask_q)
+        if not candidate and isinstance(config, dict) and config.get("farewell") is True:
+            if self._is_jev_farewell_candidate(transcript) and self._tool_supports_arg(allowed or [], "hangup_call"):
+                candidate = ("farewell", "")
+        async with aclosing(normal_stream):
+            if not isinstance(config, dict) or not (candidate or (replies and self._is_jev_faq_candidate(transcript))):
+                async for chunk in normal_stream:
+                    yield chunk
+                return
+
+            api_key = self._compose_options(options)["api_key"]
+            cfg_url = config.get("decisions_url") if isinstance(config, dict) else None
+            resolved_url = (
+                cfg_url.strip() if isinstance(cfg_url, str) and cfg_url.strip() else None
+            )
+            stream_first = asyncio.create_task(anext(normal_stream, None))
+            prefetched = self._pop_matching_jev_prefetch(call_id, transcript, candidate)
+            if prefetched is not None:
+                decision = prefetched
+                logger.info("Pipeline Jev speculative prefetch reused", call_id=call_id)
+            else:
+                url_token = _JEV_DECISIONS_URL_VAR.set(resolved_url)
+                try:
+                    decision = asyncio.create_task(self._choose_jev_faq(transcript, api_key, replies, candidate))
+                finally:
+                    _JEV_DECISIONS_URL_VAR.reset(url_token)
+            try:
+                await asyncio.wait({stream_first, decision}, return_when=asyncio.FIRST_COMPLETED)
+                if not stream_first.done():
+                    quick_reply = decision.result()
+                    if quick_reply:
+                        stream_first.cancel()
+                        await asyncio.gather(stream_first, return_exceptions=True)
+                        if isinstance(quick_reply, dict):
+                            self._pending_tool_calls_by_call[call_id] = [quick_reply]
+                            logger.info("Pipeline Jev selected a search tool", call_id=call_id, tool=quick_reply["name"])
+                        else:
+                            self._pending_tool_calls_by_call[call_id] = []
+                            logger.info("Pipeline Jev selected a fixed reply", call_id=call_id)
+                            yield quick_reply
+                        return
+                if not decision.done():
+                    decision.cancel()
+                first = await stream_first
+                if first is not None:
+                    yield first
+                    async for chunk in normal_stream:
+                        yield chunk
+            finally:
+                for task in (stream_first, decision):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(stream_first, decision, return_exceptions=True)
+
+    async def _generate_regular_stream(
         self,
         call_id: str,
         transcript: str,
@@ -710,6 +1210,7 @@ class OpenAILLMAdapter(LLMComponent):
 
         # Accumulate tool call deltas across chunks
         _tool_call_accum: dict = {}  # index -> {id, name, arguments}
+        markup = _ChatToolMarkupFilter() if merged["strip_tool_call_markup"] else None
 
         try:
             async with self._session.post(url, json=payload, headers=headers, timeout=merged["timeout_sec"]) as response:
@@ -731,6 +1232,8 @@ class OpenAILLMAdapter(LLMComponent):
                         if choices:
                             delta = choices[0].get("delta", {})
                             content = delta.get("content")
+                            if content and markup is not None:
+                                content = markup.feed(content)
                             if content:
                                 yield content
 
@@ -760,6 +1263,15 @@ class OpenAILLMAdapter(LLMComponent):
                                     entry["arguments"] += func["arguments"]
                     except json.JSONDecodeError:
                         continue
+
+            if markup is not None:
+                flushed = markup.flush()
+                if flushed:
+                    yield flushed
+                if not _tool_call_accum:
+                    farewell = markup.farewell_if_needed(transcript)
+                    if farewell:
+                        yield farewell
 
             # Parse accumulated tool calls
             if _tool_call_accum:
@@ -848,6 +1360,9 @@ class OpenAILLMAdapter(LLMComponent):
             "reasoning_effort": runtime_options.get("reasoning_effort", self._pipeline_defaults.get("reasoning_effort", getattr(self._provider_defaults, "reasoning_effort", None))),
             "timeout_sec": float(runtime_options.get("timeout_sec", self._pipeline_defaults.get("timeout_sec", self._default_timeout))),
             "use_realtime": runtime_options.get("use_realtime", self._pipeline_defaults.get("use_realtime", False)),
+            "strip_tool_call_markup": runtime_options.get(
+                "strip_tool_call_markup", self._pipeline_defaults.get("strip_tool_call_markup", False)
+            ) is True,
             "tools": runtime_options.get("tools", self._pipeline_defaults.get("tools", [])),
             "api_version": runtime_options.get(
                 "api_version",
@@ -930,6 +1445,19 @@ class OpenAILLMAdapter(LLMComponent):
 
     def _build_chat_payload(self, transcript: str, context: Dict[str, Any], merged: Dict[str, Any]) -> Dict[str, Any]:
         messages = self._coalesce_messages(transcript, context, merged)
+        if merged.get("strip_tool_call_markup") is True:
+            instruction = (
+                "Use the API's structured tool_calls field for available tools. "
+                "Never print tool names, arguments, or tool-call wrappers in the spoken reply. "
+                "If the hangup tool is unavailable, give a plain spoken goodbye when appropriate."
+            )
+            if messages and messages[0].get("role") == "system" and isinstance(messages[0].get("content"), str):
+                messages = [
+                    {**messages[0], "content": messages[0]["content"] + "\n\n" + instruction},
+                    *messages[1:],
+                ]
+            else:
+                messages = [{"role": "system", "content": instruction}, *messages]
         payload: Dict[str, Any] = {
             "model": merged["chat_model"],
             "messages": messages,
@@ -1065,8 +1593,9 @@ class OpenAITTSAdapter(TTSComponent):
 
         # Normalize known cross-provider remnants before selecting the transport:
         # the configured fallback itself may now require Realtime.
+        tts_base_url = str(merged.get("tts_base_url") or merged.get("base_url") or "")
         model = (merged.get("tts_model") or "").strip()
-        if not model or "/" in model:
+        if not model or ("/" in model and (not tts_base_url or "api.openai.com" in tts_base_url)):
             fallback_model = (self._provider_defaults.tts_model or "tts-1").strip()
             logger.warning(
                 "OpenAI TTS model looks invalid for OpenAI; falling back",
@@ -1119,6 +1648,8 @@ class OpenAITTSAdapter(TTSComponent):
             merged["response_format"] = response_format
 
         headers = _make_http_headers(merged)
+        if call_id:
+            headers["X-Call-ID"] = str(call_id)
         url = merged["tts_base_url"]
 
         # Per OpenAI API spec (/v1/audio/speech), request field is `response_format` (not `format`).
@@ -1143,7 +1674,141 @@ class OpenAITTSAdapter(TTSComponent):
                 body_text = raw.decode("utf-8", errors="ignore")
                 return resp.status, raw, body_text
 
-        status, data, body = await _post_tts(payload)
+        status: int
+        data: bytes
+        body: str
+        if response_format == "pcm":
+            t0 = time.perf_counter()
+            ttfa_ms: Optional[float] = None
+            source_rate = int(
+                merged.get("source_format", {}).get("sample_rate")
+                or merged.get("source_sample_rate_hz")
+                or merged.get("pcm_sample_rate_hz")
+                or 24000
+            )
+            target_encoding = str(merged["target_format"]["encoding"])
+            target_rate = int(merged["target_format"]["sample_rate"])
+            output_resampler = str(merged["output_resampler"])
+            chunk_ms = int(merged.get("chunk_size_ms", self._chunk_size_ms))
+            bytes_per_sample = _bytes_per_sample(target_encoding)
+            frame_bytes = max(bytes_per_sample, int(target_rate * (chunk_ms / 1000.0) * bytes_per_sample))
+
+            pcm_buf = bytearray()
+            out_buf = bytearray()
+            resample_state = None
+            header_checked = False
+            total_out_bytes = 0
+
+            async with self._session.post(url, json=payload, headers=headers, timeout=merged["timeout_sec"]) as resp:
+                if resp.status >= 400:
+                    raw = await resp.read()
+                    status = resp.status
+                    data = raw
+                    body = raw.decode("utf-8", errors="ignore")
+                else:
+                    async for raw_chunk in resp.content.iter_chunked(3840):
+                        if not raw_chunk:
+                            continue
+                        pcm_buf.extend(raw_chunk)
+
+                        if not header_checked:
+                            if len(pcm_buf) >= 12 and pcm_buf[:4] == b"RIFF" and pcm_buf[8:12] == b"WAVE":
+                                if len(pcm_buf) < 44:
+                                    continue
+                                parsed_rate = int.from_bytes(pcm_buf[24:28], "little")
+                                if 8000 <= parsed_rate <= 96000:
+                                    source_rate = parsed_rate
+                                data_idx = pcm_buf.find(b"data", 12)
+                                if 0 <= data_idx <= 4096:
+                                    if len(pcm_buf) < data_idx + 8:
+                                        continue
+                                    del pcm_buf[: data_idx + 8]
+                                    header_checked = True
+                                elif len(pcm_buf) >= 512:
+                                    del pcm_buf[:44]
+                                    header_checked = True
+                                else:
+                                    continue
+                            elif len(pcm_buf) >= 12:
+                                header_checked = True
+                            else:
+                                continue
+
+                        # Drain in multiples of 6 bytes (3 int16 samples -> exact alignment for 24kHz->8kHz/16kHz)
+                        take = (len(pcm_buf) // 6) * 6
+                        if take > 0:
+                            block = bytes(pcm_buf[:take])
+                            del pcm_buf[:take]
+                            if source_rate != target_rate:
+                                block, resample_state = resample_audio(
+                                    block,
+                                    source_rate,
+                                    target_rate,
+                                    state=resample_state,
+                                    mode=output_resampler,
+                                )
+                            encoded = convert_pcm16le_to_target_format(block, target_encoding)
+                            if encoded:
+                                out_buf.extend(encoded)
+                            while len(out_buf) >= frame_bytes:
+                                frame = bytes(out_buf[:frame_bytes])
+                                del out_buf[:frame_bytes]
+                                if ttfa_ms is None:
+                                    ttfa_ms = (time.perf_counter() - t0) * 1000.0
+                                total_out_bytes += len(frame)
+                                yield frame
+
+                    # Stream EOF: strip WAV header if tiny response < 44 bytes remained unchecked
+                    if not header_checked and len(pcm_buf) >= 12 and pcm_buf[:4] == b"RIFF" and pcm_buf[8:12] == b"WAVE":
+                        parsed_rate = int.from_bytes(pcm_buf[24:28], "little") if len(pcm_buf) >= 28 else source_rate
+                        if 8000 <= parsed_rate <= 96000:
+                            source_rate = parsed_rate
+                        data_idx = pcm_buf.find(b"data", 12)
+                        if 0 <= data_idx <= 4096 and len(pcm_buf) >= data_idx + 8:
+                            del pcm_buf[: data_idx + 8]
+                        elif len(pcm_buf) >= 44:
+                            del pcm_buf[:44]
+                        else:
+                            pcm_buf.clear()
+
+                    rem_take = (len(pcm_buf) // 2) * 2
+                    if rem_take > 0:
+                        block = bytes(pcm_buf[:rem_take])
+                        if source_rate != target_rate:
+                            block, resample_state = resample_audio(
+                                block,
+                                source_rate,
+                                target_rate,
+                                state=resample_state,
+                                mode=output_resampler,
+                            )
+                        encoded = convert_pcm16le_to_target_format(block, target_encoding)
+                        if encoded:
+                            out_buf.extend(encoded)
+
+                    while out_buf:
+                        take_out = min(frame_bytes, len(out_buf))
+                        frame = bytes(out_buf[:take_out])
+                        del out_buf[:take_out]
+                        if ttfa_ms is None:
+                            ttfa_ms = (time.perf_counter() - t0) * 1000.0
+                        total_out_bytes += len(frame)
+                        yield frame
+
+                    total_ms = (time.perf_counter() - t0) * 1000.0
+                    logger.info(
+                        "OpenAI TTS streaming synthesis completed",
+                        call_id=call_id,
+                        ttfa_ms=round(ttfa_ms or 0.0, 1),
+                        total_ms=round(total_ms, 1),
+                        output_bytes=total_out_bytes,
+                        source_rate=source_rate,
+                        target_encoding=target_encoding,
+                        target_sample_rate=target_rate,
+                    )
+                    return
+        else:
+            status, data, body = await _post_tts(payload)
         if status >= 400:
             body_lower = (body or "").lower()
             # Some OpenAI accounts do not have access to all TTS models. If we hit an invalid model error,
