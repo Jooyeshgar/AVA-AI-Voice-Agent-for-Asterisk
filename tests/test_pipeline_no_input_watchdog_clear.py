@@ -1,3 +1,4 @@
+from pathlib import Path
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -55,7 +56,7 @@ class _StubResolution:
 @pytest.mark.asyncio
 async def test_no_input_processing_cleared_when_pipeline_turn_returns_early(monkeypatch):
     import src.engine as eng_mod
-    assert eng_mod.__file__.startswith("/tmp/wt_check/"), eng_mod.__file__
+    assert Path(eng_mod.__file__).resolve().is_relative_to(Path(__file__).resolve().parents[1])
 
     cfg = AppConfig(
         default_provider="local",
