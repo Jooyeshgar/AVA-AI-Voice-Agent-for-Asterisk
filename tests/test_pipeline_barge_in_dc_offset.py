@@ -1,3 +1,4 @@
+from pathlib import Path
 import struct
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -16,7 +17,7 @@ def _dc_frame(amplitude: int, dc: int = 1500) -> AudioSocketAudioFrame:
 
 @pytest.mark.asyncio
 async def test_pipeline_barge_in_ignores_dc_offset_and_triggers_on_ac_speech():
-    assert engine_module.__file__.startswith("/tmp/wt_check/"), engine_module.__file__
+    assert Path(engine_module.__file__).resolve().is_relative_to(Path(__file__).resolve().parents[1])
     e, s, _ = ingress_engine(rate=8000)
     s.provider_name = "gated"
     s.pipeline_name = "p1"
