@@ -53,7 +53,10 @@ def test_matching_sellers_only_and_followup_use_actual_ranked_results():
     assert followup_reply("سومی رو بگو",sellers,text)==""
     assert result_answer(SUPPLIERS,"متفاوت",result) is None
     body["results"]=[{"title":"فسفات کلسیم","seller":"فروشنده الف"}]
-    assert result_answer(SUPPLIERS,query,result) is None
+    unmatched_text, unmatched_sellers = result_answer(SUPPLIERS, query, result)
+    assert "پیدا نکردم" in unmatched_text
+    assert "فروشنده الف" not in unmatched_text
+    assert unmatched_sellers == ()
     body["results"]=[]
     assert "پیدا نکردم" in result_answer(SUPPLIERS,query,result)[0]
     result["result"]["isError"]=True
@@ -811,3 +814,17 @@ def test_supplier_detail_fast_path_requires_an_unambiguous_affirmative_request()
     assert "02112345678" in followup_reply("لطفاً شماره تماس گزینه دومی رو بگید", sellers, "", records=records)
     assert "شیراز" in followup_reply("دومی کدوم شهره؟", sellers, "", records=records)
     assert followup_reply("قیمت دومی چنده؟", (), "") == ""
+
+
+def test_oscilloscope_lookup_ignores_small_talk_and_verifies_bilingual_listing_titles():
+    query = "اسیلوسکوپ"
+    for phrase in ("اوسیلوسکوپ دارین؟", "ممنون، منم خوبم اوسیلوسکوپ دارین", "مرسی من هم خوبم اسیلوسکوپ دارین"):
+        assert search_candidate(phrase, catalog_aliases=True) == (SUPPLIERS, query)
+    assert search_candidate("منم خوبم", catalog_aliases=True) is None
+    result = {"status": "success", "result": {"structuredContent": {"query": query, "results": [
+        {"title": "کتاب داستانک‌های شاهنامه", "seller": "کتاب‌فروش"},
+        {"title": "Digital Oscilloscope DHO 804", "seller": "فروشنده ابزار"},
+    ]}}}
+    text, sellers = result_answer(SUPPLIERS, query, result, direct_sellers=True)
+    assert sellers == ("فروشنده ابزار",)
+    assert text == "فروشنده ابزار این محصول رو آگهی کرده."

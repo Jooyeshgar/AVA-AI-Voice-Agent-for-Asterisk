@@ -850,3 +850,164 @@ async def test_supplier_followup_uses_ordinals_only_for_verified_spoken_order(mo
             engine._pipeline_queues[call_id].put_nowait(None)
             runner.cancel()
             await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("partial", "allow_lookup", "expect_cue"), [
+    ("خیلی خوب باشه دستت درد نکنه", True, False),
+    ("خدافظ", True, False),
+    ("بدرود", True, False),
+    ("آیا کلسیم کلراید دارید؟", False, False),
+    ("آیا کلسیم کلراید دارید؟", True, True),
+])
+async def test_pending_stt_cue_requires_an_authorized_search(monkeypatch, partial, allow_lookup, expect_cue):
+    engine = _build_engine(monkeypatch)
+    engine.streaming_playback_manager = _FakePlaybackManager()
+    cue_played = asyncio.Event()
+    packets = asyncio.Queue()
+    tool_name = "mcp_jooyeshgar_search_suppliers"
+
+    class PendingSTT(STTComponent):
+        def __init__(self):
+            self.partial = partial
+
+        async def transcribe(self, call_id, audio_pcm16, sample_rate_hz, options):
+            packets.put_nowait(None)
+            return ""
+
+        def pop_partial(self, call_id):
+            value, self.partial = self.partial, ""
+            return value
+
+        def has_pending_final(self, call_id):
+            return True
+
+    async def play_cue(*args, **kwargs):
+        cue_played.set()
+        return True
+
+    cue = AsyncMock(side_effect=play_cue)
+    monkeypatch.setattr(engine, "_play_pipeline_early_ack", cue)
+    registry = ToolRegistry.isolated()
+    registry.register_instance(_DummyTool(tool_name))
+    call_id = "pending-search-cue"
+    session = CallSession(call_id=call_id, caller_channel_id=call_id)
+    session.pipeline_name = "p10"
+    session.audio_capture_enabled = True
+    session.context_name = "receptionist"
+    session.tool_runtime_registry = registry
+    session.allowed_tools = [tool_name] if allow_lookup else []
+
+    class SilentLLM(LLMComponent):
+        async def generate(self, call_id, transcript, context, options):
+            return LLMResponse(text="", tool_calls=[])
+
+    class SilentTTS(TTSComponent):
+        async def synthesize(self, call_id, text, options):
+            return
+            yield b""
+
+    resolution = _StubResolution(
+        stt_adapter=PendingSTT(), llm_adapter=SilentLLM(), tts_adapter=SilentTTS(),
+        stt_options={"streaming": False, "telephone_live_turns": True, "chunk_ms": 80},
+        llm_options={"jev_fast_faq": {"search": True, "search_ack": {"pending_wavs": ["/tmp/cue.wav"]}}},
+    )
+    monkeypatch.setattr(engine.pipeline_orchestrator, "get_pipeline", lambda *a, **k: resolution)
+    monkeypatch.setattr(engine.transport_orchestrator, "get_context_config", lambda *a, **k: SimpleNamespace(
+        prompt=None, greeting=None, tools=session.allowed_tools,
+        disable_global_in_call_tools=[], tool_wait_ux={"filler_enabled": True, "search_tools": [tool_name]},
+    ))
+    await engine.session_store.upsert_call(session)
+    input_queue = engine._pipeline_queues[call_id] = asyncio.Queue()
+    engine._pipeline_forced[call_id] = True
+    runner = asyncio.create_task(engine._pipeline_runner(call_id))
+    try:
+        async with asyncio.timeout(2):
+            await input_queue.put(bytes(2560))
+            await packets.get()
+            await asyncio.sleep(0.18)
+            await input_queue.put(bytes(2560))
+            await packets.get()
+            if expect_cue:
+                await cue_played.wait()
+            else:
+                await asyncio.sleep(0.05)
+            await input_queue.put(None)
+            await runner
+        assert cue.await_count == int(expect_cue)
+    finally:
+        if not runner.done():
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("results", "expected"), [
+    ([{"title": "داستانک‌های شاهنامه", "seller": "کتاب‌فروش"}], "فروشنده‌ای پیدا نکردم"),
+    ([{"title": "Digital Oscilloscope DHO 804", "seller": "فروشنده ابزار"}], "این محصول رو آگهی کرده"),
+    (None, "نتونستم نتیجه"),
+])
+async def test_supplier_search_reports_evidence_without_stock_claims(monkeypatch, results, expected):
+    from src.pipelines.jev_routes import SUPPLIERS, search_candidate
+
+    engine = _build_engine(monkeypatch, overlap=False)
+    engine.streaming_playback_manager = _FakePlaybackManager()
+    stt = _ResultStreamingStubSTT()
+    spoken = asyncio.Queue()
+    requested = []
+    query = "اسیلوسکوپ"
+
+    class SearchLLM(LLMComponent):
+        async def generate(self, call_id, transcript, context, options):
+            if not transcript:
+                return LLMResponse(text="بله موجوده، دوباره جست‌وجو می‌کنم.", tool_calls=[])
+            tool, product = search_candidate(transcript, catalog_aliases=True)
+            requested.append(product)
+            return LLMResponse(text="", tool_calls=[{
+                "id": "test-supplier", "name": tool, "parameters": {"query": product},
+                "origin": "jev_quick_search",
+            }])
+
+    class CaptureTTS(TTSComponent):
+        async def synthesize(self, call_id, text, options):
+            spoken.put_nowait(text)
+            yield bytes(320)
+
+    tool_result = {"status": "timeout"} if results is None else {
+        "status": "success", "result": {"structuredContent": {"query": query, "results": results}},
+    }
+    registry = ToolRegistry.isolated()
+    registry.register_instance(_DummyTool(SUPPLIERS, tool_result))
+    call_id = "verified-supplier-answer"
+    session = CallSession(call_id=call_id, caller_channel_id=call_id)
+    session.pipeline_name = "p10"
+    session.context_name = "receptionist"
+    session.tool_runtime_registry = registry
+    session.allowed_tools = [SUPPLIERS]
+    resolution = _StubResolution(
+        stt_adapter=stt, llm_adapter=SearchLLM(), tts_adapter=CaptureTTS(),
+        stt_options={"streaming": True, "telephone_live_turns": True},
+        llm_options={"jev_fast_faq": {"search": True, "catalog_aliases": True, "direct_sellers": True}},
+    )
+    monkeypatch.setattr(engine.pipeline_orchestrator, "get_pipeline", lambda *a, **k: resolution)
+    monkeypatch.setattr(engine.transport_orchestrator, "get_context_config", lambda *a, **k: SimpleNamespace(
+        prompt=None, greeting=None, tools=[SUPPLIERS], disable_global_in_call_tools=[], tool_wait_ux=None,
+    ))
+    await engine.session_store.upsert_call(session)
+    input_queue = engine._pipeline_queues[call_id] = asyncio.Queue()
+    engine._pipeline_forced[call_id] = True
+    runner = asyncio.create_task(engine._pipeline_runner(call_id))
+    try:
+        async with asyncio.timeout(3):
+            await stt.started.wait()
+            await stt.results.put("ممنون، منم خوبم اوسیلوسکوپ دارین؟")
+            answer = await spoken.get()
+            await input_queue.put(None)
+            await runner
+        assert requested == [query]
+        assert expected in answer
+        assert all(word not in answer for word in ("بله", "موجوده", "نداریم", "کتاب‌فروش"))
+    finally:
+        if not runner.done():
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)

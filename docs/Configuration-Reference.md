@@ -114,8 +114,9 @@ stock. For live Jev searches, `options.llm.jev_fast_faq.search_ack`
 can specify a list of prerecorded `wavs` and a `delay_ms` from 0 to 2000.
 The agent must have filler enabled and permission for the lookup. AVA rotates
 the clips while the decision and lookup run. Set `pending_wavs` to short,
-neutral clips for live AudioSocket turns with local VAD while the STT adapter
-reports that cloud transcription is pending. Caller speech interrupts this
+neutral clips for live AudioSocket searches with local VAD. AVA plays a clip
+when the partial transcript matches an enabled lookup while cloud transcription
+is pending. Caller speech interrupts this
 clip, and a completed cue also covers the wait before a search. With typing
 enabled, short keyboard bursts start after at least 1.2 seconds of search wait
 and stop when the answer is ready.
@@ -507,6 +508,7 @@ Controls interruption of TTS playback when the caller speaks.
 - barge_in.pipeline_live_energy_threshold: 100–10000 (optional). RMS threshold override for `telephone_live_turns` pipelines; when unset, defaults to `min(pipeline_energy_threshold, 450)`.
 - barge_in.pipeline_farewell_barge_in_enabled: true/false (default `true`). Allows caller barge-in during `pipeline-tts-farewell` playback; set `false` to prevent mid-farewell interruptions.
 - barge_in.pipeline_live_finish_sentence_on_barge: true/false (default `false`). For live AudioSocket turns with local VAD and sentence-by-sentence TTS, prepares a complete sentence or clip before playback. On barge-in, finishes that audio while forwarding caller speech to STT immediately. Cues, typing, and other playback paths use immediate interruption.
+- barge_in.pipeline_live_pvad_enabled: true/false (default `false`). Enables the experimental speaker-profile veto during live AudioSocket playback. Validate it on the target callers and phone hardware before enabling it.
 - barge_in.pipeline_adaptive_noise_floor_enabled: true/false (default `false`). Tracks background AC RMS noise on `telephone_live_turns` and adapts the effective barge-in threshold between the base threshold and `pipeline_adaptive_noise_floor_max_threshold`.
 - barge_in.pipeline_adaptive_noise_floor_multiplier: 1.0–6.0 (default `2.2`). Multiplier applied to the tracked noise floor when `pipeline_adaptive_noise_floor_enabled` is true.
 - barge_in.pipeline_adaptive_noise_floor_max_threshold: 200–10000 (default `1800`). Upper clamp for the adaptive noise-floor barge-in threshold.

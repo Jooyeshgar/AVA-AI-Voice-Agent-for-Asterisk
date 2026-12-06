@@ -191,7 +191,6 @@ pipelines:
             delay_ms: 40
             pending_wavs:
               - /app/config/jev-search-cues/one-moment.wav
-              - /app/config/jev-search-cues/take-a-look.wav
             wavs:
               - /app/config/jev-search-cues/take-a-look.wav
               - /app/config/jev-search-cues/checking.wav
@@ -346,7 +345,6 @@ pipelines:
             delay_ms: 40
             pending_wavs:
               - /app/config/jev-search-cues/one-moment.wav
-              - /app/config/jev-search-cues/take-a-look.wav
             wavs:
               - /app/config/jev-search-cues/take-a-look.wav
               - /app/config/jev-search-cues/checking.wav

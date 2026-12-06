@@ -12744,10 +12744,6 @@ class Engine:
                         speech_candidate = self._is_pipeline_barge_speech(
                             session, pcm_bytes, pcm_rate, energy, threshold
                         )
-                    if speech_candidate:
-                        speech_candidate = self._is_pipeline_barge_speech(
-                            session, pcm_bytes, pcm_rate, effective_energy, threshold
-                        )
                     duplex_fsm = session.vad_state.get("duplex_fsm") if live_turns else None
                     if (
                         speech_candidate
@@ -12854,7 +12850,7 @@ class Engine:
                         barge_triggered
                         and live_turns
                         and pcm_rate == 8000
-                        and getattr(cfg, "pipeline_live_pvad_enabled", True)
+                        and getattr(cfg, "pipeline_live_pvad_enabled", False)
                     ):
                         voice_profile = session.vad_state.get("pipeline_voice_profile")
                         preroll_buf = session.vad_state.get("pipeline_barge_preroll", b"")
@@ -12879,11 +12875,13 @@ class Engine:
                     if barge_triggered:
                         if hasattr(self.streaming_playback_manager, 'set_ducking'): self.streaming_playback_manager.set_ducking(caller_channel_id, 1.0)
                         try:
+                            reaction_s = None
                             try:
-                                if float(getattr(session, "barge_start_ts", 0.0) or 0.0) > 0.0:
-                                    reaction_s = max(0.0, now - float(session.barge_start_ts))
+                                started_at = float(getattr(session, "barge_start_ts", 0.0) or 0.0)
+                                reaction_s = max(0.0, now - started_at) if started_at > 0.0 else None
+                                if reaction_s is not None:
                                     _BARGE_REACTION_SECONDS.observe(reaction_s)
-                                    session.barge_start_ts = 0.0
+                                session.barge_start_ts = 0.0
                             except Exception:
                                 pass
                             triggered_voiced_ms = (
@@ -12892,8 +12890,8 @@ class Engine:
                                 else int(getattr(session, "barge_in_candidate_ms", 0) or 0)
                             )
                             if duplex_fsm is not None:
-                                if float(getattr(session, "barge_start_ts", 0.0) or 0.0) > 0.0:
-                                    duplex_fsm.record_stop_latency(max(0.0, (now - float(session.barge_start_ts)) * 1000.0))
+                                if reaction_s is not None:
+                                    duplex_fsm.record_stop_latency(reaction_s * 1000.0)
                                 elif triggered_voiced_ms > 0:
                                     duplex_fsm.record_stop_latency(float(triggered_voiced_ms))
                                 duplex_fsm.barge_ins += 1
@@ -12987,7 +12985,7 @@ class Engine:
                                     dfsm = session.vad_state.get("duplex_fsm")
                                     if dfsm is not None and dfsm.state in ("IDLE", "WAIT", "SPEAK", "DUAL"):
                                         dfsm.transition("LISTEN", trigger="T1,I1", reason="caller_voice")
-                                    if pcm_rate == 8000 and listen_ac >= 350 and getattr(getattr(self.config, "barge_in", None), "pipeline_live_pvad_enabled", True):
+                                    if pcm_rate == 8000 and listen_ac >= 350 and getattr(getattr(self.config, "barge_in", None), "pipeline_live_pvad_enabled", False):
                                         vp = session.vad_state.get("pipeline_voice_profile")
                                         if vp is not None:
                                             vp.enroll(pcm_bytes)
@@ -18839,10 +18837,30 @@ class Engine:
                 and not (session.vad_state.get("pipeline_talk_detect") or {}).get("enabled", False)
             )
             pending_since = None
-            pending_preview = ""
+            pending_search = False
             pending_cue = None
             final_cue = None
             has_pending_final = getattr(pipeline.stt_adapter, "has_pending_final", None)
+
+            def matches_search_cue(text: str) -> bool:
+                from .pipelines.jev_routes import can_acknowledge_search
+
+                if not isinstance(jev_options, dict) or jev_options.get("search") is not True:
+                    return False
+                allowed = set(llm_options.get("tools") or ())
+                configured = wait_audio.get("search_tools") if isinstance(wait_audio, dict) else None
+                if configured:
+                    allowed.intersection_update(configured)
+                return can_acknowledge_search(
+                    text, allowed, catalog_aliases=jev_options.get("catalog_aliases") is True,
+                )
+
+            def is_closing_for_cue(text: str) -> bool:
+                policy = resolve_hangup_policy(self._tool_config_for_session(session).get("tools") or {})
+                end_markers = normalize_marker_list(
+                    policy.get("markers", {}).get("end_call"), DEFAULT_HANGUP_MARKERS["end_call"],
+                )
+                return text_contains_end_call_intent(text, end_markers) or text_is_short_polite_closing(text)
 
             async def play_pending_cue(state):
                 if (
@@ -18908,7 +18926,7 @@ class Engine:
 
                 async def process_audio(audio_chunk: bytes) -> None:
                     nonlocal stt_started, last_speculative_query
-                    nonlocal pending_since, pending_preview, pending_cue, final_cue
+                    nonlocal pending_since, pending_search, pending_cue, final_cue
                     transcript = ""
                     if live_turns:
                         stt_started = time.monotonic()
@@ -18947,9 +18965,10 @@ class Engine:
                             now = time.monotonic()
                             if pending_since is None:
                                 pending_since = now
-                            pending_preview = partial or pending_preview
+                            if partial:
+                                pending_search = matches_search_cue(partial) and not is_closing_for_cue(partial)
                             if (
-                                pending_cue is None and pending_preview and now - pending_since >= 0.16
+                                pending_cue is None and pending_search and now - pending_since >= 0.16
                                 and transcript_queue.empty() and not session.vad_state.get("pipeline_barge_event")
                                 and session.audio_capture_enabled
                                 and not self.streaming_playback_manager.active_streams.get(call_id)
@@ -18968,7 +18987,7 @@ class Engine:
                                     final_cue = (transcript, pending_cue)
                             pending_cue = None
                             pending_since = None
-                            pending_preview = ""
+                            pending_search = False
                     if not transcript:
                         return
                     last_speculative_query = None
@@ -19128,7 +19147,6 @@ class Engine:
                     from .pipelines.jev_routes import (
                         FAQS,
                         SUPPLIERS,
-                        can_acknowledge_search,
                         extract_supplier_records,
                         followup_reply,
                         result_answer,
@@ -19664,25 +19682,11 @@ class Engine:
                                     jev_search_paths and isinstance(wait_audio, dict)
                                     and wait_audio.get("filler_enabled") and not reply_override
                                 ):
-                                    configured_searches = set(wait_audio.get("search_tools") or ())
-                                    cue_tools = set(llm_options.get("tools") or ())
-                                    if configured_searches:
-                                        cue_tools &= configured_searches
-                                    if can_acknowledge_search(
-                                        llm_transcript, cue_tools,
-                                        catalog_aliases=jev_faq.get("catalog_aliases") is True,
-                                    ):
+                                    if matches_search_cue(llm_transcript):
                                         selected_ack_paths = jev_search_paths
                                         selected_ack_delay = jev_search_delay
                             if not _filler_enabled and not recovery and not early_ack_played and selected_ack_paths:
-                                policy = resolve_hangup_policy(self._tool_config_for_session(session).get("tools") or {})
-                                end_markers = normalize_marker_list(
-                                    policy.get("markers", {}).get("end_call"), DEFAULT_HANGUP_MARKERS["end_call"]
-                                )
-                                if not (
-                                    text_contains_end_call_intent(transcript_text, end_markers)
-                                    or text_is_short_polite_closing(transcript_text)
-                                ):
+                                if not is_closing_for_cue(transcript_text):
                                     jev_cue_scheduled = live_jev
                                     early_ack_task = asyncio.create_task(self._play_pipeline_early_ack(
                                         call_id, stream_id, stream_q, wav_paths=selected_ack_paths,
@@ -20997,6 +21001,22 @@ class Engine:
                                             # Only the deterministic answer preserves the result order.
                                             if canonical_tool == SUPPLIERS and quick_search_answer:
                                                 supplier_records = extract_supplier_records(query, result)
+                                        if live_jev and canonical_tool == SUPPLIERS and quick_search_answer is None:
+                                            if quick_search:
+                                                quick_search_answer = (
+                                                    "نتونستم نتیجهٔ جست‌وجو رو تأیید کنم. اگه مدل یا اسم دقیق‌تری دارید، بفرمایید.",
+                                                    (),
+                                                )
+                                            else:
+                                                supplier_instructions = (
+                                                    "پاسخ را با نتیجهٔ همین جست‌وجو شروع کن و آگهی مرتبط را به فروشنده نسبت بده. "
+                                                    "اگر موجودی تأیید نشده، بگو که موجودی تأیید نشده است. "
+                                                    "اگر نتیجهٔ مرتبطی نیست، بگو در جست‌وجو آگهی مرتبطی پیدا نشد. "
+                                                    "برای ادامه، یک مشخصهٔ دقیق‌تر از محصول بخواه."
+                                                )
+                                                continuation_options = dict(continuation_options or {})
+                                                prompt = continuation_options.get("system_prompt") or self.config.llm.prompt or ""
+                                                continuation_options["system_prompt"] = f"{prompt}\n\n{supplier_instructions}".strip()
                                         try:
                                             context_for_llm = {
                                                 "prior_messages": _sanitize_for_llm(llm_context_history),

@@ -629,3 +629,26 @@ async def test_stt_wait_cue_keeps_silence_clock_and_forwards_a_resumed_onset(mon
     e._apply_barge_in_action.assert_awaited_once()
     assert cue["cancelled"].is_set()
     assert queue.get_nowait() == speech.payload * 3
+
+
+@pytest.mark.asyncio
+async def test_live_barge_checks_each_frame_once_and_does_not_veto_by_speaker_by_default(monkeypatch):
+    from src.config import BargeInConfig
+
+    e, s, _ = live_pipeline_playback(monkeypatch)
+    assert BargeInConfig().pipeline_live_pvad_enabled is False
+    s.vad_state["pipeline_voice_profile"] = SimpleNamespace(
+        enrolled=True, is_third_party=Mock(return_value=True),
+    )
+    e.config.barge_in.pipeline_adaptive_noise_floor_enabled = False
+    e.config.barge_in.pipeline_live_energy_threshold = 650
+    confirm = Mock(return_value=True)
+    monkeypatch.setattr(e, "_is_pipeline_barge_speech", confirm)
+    await e.session_store.upsert_call(s)
+
+    for _ in range(16):
+        await e._audiosocket_handle_audio("ingress", biased_frame(1200, 0))
+
+    assert confirm.call_count == 16
+    s.vad_state["pipeline_voice_profile"].is_third_party.assert_not_called()
+    e._apply_barge_in_action.assert_awaited_once()

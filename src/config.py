@@ -1111,7 +1111,7 @@ class BargeInConfig(BaseModel):
     pipeline_live_dual_duck_min_ms: int = Field(default=140)
     pipeline_live_dual_duck_gain: float = Field(default=0.22)
     pipeline_live_echo_guard_enabled: bool = Field(default=True)
-    pipeline_live_pvad_enabled: bool = Field(default=True)
+    pipeline_live_pvad_enabled: bool = Field(default=False)
     pipeline_live_pvad_min_similarity: float = Field(default=0.45)
     pipeline_live_jev_overlap_enabled: bool = Field(default=True)
     # Pipelines: prefer Asterisk-side talk detection (TALK_DETECT) for robust barge-in,

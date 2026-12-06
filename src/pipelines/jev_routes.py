@@ -32,6 +32,8 @@ _PRODUCT_ALIASES = {
     "کات راک": "کتراک",
     "کت راک": "کتراک",
     "قفلشو": "قفل شو",
+    "اوسیلوسکوپ": "اسیلوسکوپ",
+    "اسیلسکوپ": "اسیلوسکوپ",
 }
 _BILINGUAL_TECH_ALIASES = {
     "ال ای دی": "led",
@@ -47,6 +49,7 @@ _BILINGUAL_TECH_ALIASES = {
     "ای سی": "ac",
     "فنیرسی": "fnirsi",
     "فینیرسی": "fnirsi",
+    "اسیلوسکوپ": "oscilloscope",
 }
 _AMBIGUOUS_PRODUCTS = {"کلراید", "کلرید", "نیترات", "سولفات"}
 
@@ -78,7 +81,7 @@ def search_candidate(
     if re.search(r"\b(?:و|یا|اما|ولی|قیمت(?:ش)?|شماره|ایمیل|موبایل|خداحافظ|تماس|چند|کدوم|کدام)\b", text):
         return None
     text = re.sub(
-        r"^(?:(?:سلام|ببخشید|لطفا|آیا|آهان|اها|خیلی\s+هم\s+عالی|عالی|ممنون|مرسی|باشه|خب|خیلی\s+(?:خب|خوب)|ببینم|می\s+خواستم\s+ببینم|می\s+خواستم\s+بپرسم|نه\s+ببین|ببینید|ببین|عرضم\s+به\s+حضورتون|حقیقتش|راستش|من)\s+)+|\s+لطفا$",
+        r"^(?:(?:سلام|ببخشید|لطفا|آیا|آهان|اها|خیلی\s+هم\s+عالی|عالی|ممنون|مرسی|منم\s+خوبم|من\s+هم\s+خوبم|من\s+خوبم|باشه|خب|خیلی\s+(?:خب|خوب)|ببینم|می\s+خواستم\s+ببینم|می\s+خواستم\s+بپرسم|نه\s+ببین|ببینید|ببین|عرضم\s+به\s+حضورتون|حقیقتش|راستش|من)\s+)+|\s+لطفا$",
         "",
         text,
     )
@@ -176,6 +179,8 @@ def extract_supplier_records(query: str, result: dict[str, Any]) -> tuple[dict[s
         return ()
 
     query_terms = _product_tokens(query)
+    if not query_terms:
+        return ()
     records: list[dict[str, Any]] = []
     seen_sellers: set[str] = set()
     for item in results:
@@ -238,13 +243,10 @@ def result_answer(
     results = body.get("results")
     if not isinstance(results, list):
         return None
-    if not results:
-        return "توی نتایج جست‌وجو فروشنده‌ای پیدا نکردم. اگه اسم دیگه‌ای برای محصول هست، بفرمایید.", ()
-
     records = extract_supplier_records(query, result)
     sellers = [rec["seller"] for rec in records]
     if not sellers:
-        return None
+        return "توی نتایج جست‌وجو فروشنده‌ای پیدا نکردم. اگه اسم دیگه‌ای برای محصول هست، بفرمایید.", ()
     if direct_sellers:
         if len(sellers) == 1:
             return f"{sellers[0]} این محصول رو آگهی کرده.", tuple(sellers)
