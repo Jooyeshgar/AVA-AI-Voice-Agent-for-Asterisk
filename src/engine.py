@@ -18883,10 +18883,18 @@ class Engine:
 
             jev_options = llm_options.get("jev_fast_faq") or {}
             search_ack = jev_options.get("search_ack") if isinstance(jev_options, dict) else None
-            pending_wavs = search_ack.get("pending_wavs") if isinstance(search_ack, dict) else None
+            raw_pending_stt = jev_options.get("pending_stt_wavs") if isinstance(jev_options, dict) else None
+            cue_for_all_pending_stt = isinstance(raw_pending_stt, list) and bool(raw_pending_stt)
+            pending_wavs = (
+                raw_pending_stt
+                if cue_for_all_pending_stt
+                else (search_ack.get("pending_wavs") if isinstance(search_ack, dict) else None)
+            )
             pending_wavs = tuple(dict.fromkeys(
                 path for path in pending_wavs if isinstance(path, str) and path
             )) if isinstance(pending_wavs, list) else ()
+            raw_greeting_stt = jev_options.get("pending_greeting_stt_wav") if isinstance(jev_options, dict) else None
+            greeting_pending_wav = (raw_greeting_stt,) if isinstance(raw_greeting_stt, str) and raw_greeting_stt else ()
             slow_ack = jev_options.get("slow_question_ack") if isinstance(jev_options, dict) else None
             cue_for_slow_final = isinstance(slow_ack, dict) and slow_ack.get("pending_final") is True
             listen_cue = (
@@ -18921,6 +18929,12 @@ class Engine:
                 )
                 return text_contains_end_call_intent(text, end_markers) or text_is_short_polite_closing(text)
 
+            def use_opening_greeting_cue() -> bool:
+                if not greeting_pending_wav or session.vad_state.get("greeting_wait_played"):
+                    return False
+                assistant_msgs = [m for m in session.conversation_history if m.get("role") == "assistant"]
+                return len(assistant_msgs) <= 1 and not any("سلام" in (m.get("content") or "") for m in assistant_msgs)
+
             async def play_pending_cue(state):
                 if (
                     state["stop"].is_set() or not session.audio_capture_enabled
@@ -18941,14 +18955,18 @@ class Engine:
                     return
                 session.vad_state["pipeline_stt_cue"] = state
                 try:
-                    logger.info("Pipeline STT wait cue scheduled", call_id=call_id)
+                    opening_greeting = use_opening_greeting_cue()
+                    cue_wavs = greeting_pending_wav if opening_greeting else pending_wavs
+                    logger.info("Pipeline STT wait cue scheduled", call_id=call_id, opening_greeting=opening_greeting)
                     played_pending = await self._play_pipeline_early_ack(
-                        call_id, stream_id, queue, wav_paths=pending_wavs,
+                        call_id, stream_id, queue, wav_paths=cue_wavs,
                         encoding="mulaw", sample_rate=8000, delay_ms=0,
                         started=state["started"], stop_ev=state["stop"],
                     )
                     if played_pending or state["started"].is_set():
                         session.vad_state["spoken_wait_cue_played"] = True
+                        if opening_greeting:
+                            session.vad_state["greeting_wait_played"] = True
                     await self._put_pipeline_stream_chunk(call_id, stream_id, queue, None)
                     await self.streaming_playback_manager.stop_streaming_playback(call_id, drain=True)
                 except _PipelinePlaybackInterrupted:
@@ -19029,7 +19047,13 @@ class Engine:
                             now = time.monotonic()
                             if pending_since is None:
                                 pending_since = now
-                            if partial:
+                            if cue_for_all_pending_stt:
+                                _in_instant_draft = (
+                                    isinstance(session.jooyeshgar_buy_offer_draft, dict)
+                                    and session.jooyeshgar_buy_offer_draft.get("stage") != "confirm"
+                                )
+                                pending_search = not _in_instant_draft and not (partial and is_closing_for_cue(partial))
+                            elif partial:
                                 from .pipelines.jev_routes import can_acknowledge_slow_question
 
                                 pending_search = not is_closing_for_cue(partial) and (
@@ -19048,7 +19072,7 @@ class Engine:
                                     )
                                 )
                             if (
-                                pending_cue is None and pending_search and now - pending_since >= 0.16
+                                pending_cue is None and pending_search and now - pending_since >= 0.28
                                 and transcript_queue.empty() and not session.vad_state.get("pipeline_barge_event")
                                 and session.audio_capture_enabled
                                 and not self.streaming_playback_manager.active_streams.get(call_id)
@@ -19921,6 +19945,7 @@ class Engine:
                         tts_stream_task = None
                         text_q = None
                         early_ack_task = None
+                        early_opening_greeting = False
                         early_ack_stop_ev = asyncio.Event()
                         spoken_parts: list[SpokenPart] = []
 
@@ -19938,6 +19963,8 @@ class Engine:
                             early_ack_played = result is True
                             if early_ack_played or early_ack_started.is_set():
                                 turn_spoken_wait_cue = True
+                                if early_opening_greeting:
+                                    session.vad_state["greeting_wait_played"] = True
 
                         try:
                             self._assign_session_provider(session, "pipeline")
@@ -20006,6 +20033,9 @@ class Engine:
                             if not _filler_enabled and not recovery and not early_ack_played and not turn_spoken_wait_cue and selected_ack_paths:
                                 if not is_closing_for_cue(transcript_text):
                                     jev_cue_scheduled = live_jev
+                                    early_opening_greeting = use_opening_greeting_cue()
+                                    if early_opening_greeting:
+                                        selected_ack_paths = greeting_pending_wav
                                     early_ack_task = asyncio.create_task(self._play_pipeline_early_ack(
                                         call_id, stream_id, stream_q, wav_paths=selected_ack_paths,
                                         encoding=tts_encoding, sample_rate=tts_rate, delay_ms=selected_ack_delay,
@@ -20869,7 +20899,22 @@ class Engine:
                             else:
                                 for lookup in lookups:
                                     prefetch_search(candidate=lookup)
-                        for tool_call in tool_calls:
+                        if len(tool_calls) > 1:
+                            _deduped_calls = []
+                            _seen_calls = set()
+                            for _tc in tool_calls:
+                                try:
+                                    _tc_name = tool_registry.canonicalize_tool_name(_tc.get("name"))
+                                except Exception:
+                                    _tc_name = _tc.get("name")
+                                _tc_key = (_tc_name, json.dumps(_tc.get("parameters") or {}, sort_keys=True, ensure_ascii=False))
+                                if _tc_key not in _seen_calls:
+                                    _seen_calls.add(_tc_key)
+                                    _deduped_calls.append(_tc)
+                            tool_calls = _deduped_calls
+                        batched_tool_calls: list[dict[str, Any]] = []
+                        batched_tool_messages: list[dict[str, Any]] = []
+                        for tool_call_idx, tool_call in enumerate(tool_calls):
                             name = tool_call.get("name")
                             args = tool_call.get("parameters") or {}
                             function_call_id = stable_tool_call_id(tool_call.get("id"))
@@ -21355,18 +21400,29 @@ class Engine:
                                             name, result,
                                             llm_options if result.get("internal_notification") else {**(llm_options or {}), "tools": [], "tools_enabled": False},  # local fix: keep Agent prompt on tool continuation
                                         )
+                                        batched_tool_calls.append({
+                                            "id": function_call_id,
+                                            "type": "function",
+                                            "function": {"name": name, "arguments": json.dumps(args)},
+                                        })
+                                        batched_tool_messages.append(_ts_msg(
+                                            "tool", tool_result_msg,
+                                            tool_call_id=function_call_id,
+                                        ))
+                                        if tool_call_idx < len(tool_calls) - 1 and any(
+                                            tool_registry.get(_rem.get("name")) for _rem in tool_calls[tool_call_idx + 1:]
+                                        ):
+                                            logger.info("Tool result buffered for combined continuation", tool=name, call_id=call_id)
+                                            continue
                                         # Tool protocol messages are LLM context only. Keep
                                         # persisted conversation_history transcript-only.
                                         llm_context_history = list(conversation_history)
                                         llm_context_history.append(_ts_msg(
                                             "assistant", None,
-                                            tool_calls=[{"id": function_call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]
+                                            tool_calls=batched_tool_calls,
                                         ))
-                                        llm_context_history.append(_ts_msg(
-                                            "tool", tool_result_msg,
-                                            tool_call_id=function_call_id
-                                        ))
-                                        logger.info("Tool result added to LLM context, triggering continuation", tool=name, call_id=call_id)
+                                        llm_context_history.extend(batched_tool_messages)
+                                        logger.info("Tool result added to LLM context, triggering continuation", tool=name, batch_count=len(batched_tool_calls), call_id=call_id)
                                         
                                         # A structured matching result can skip the second LLM request.
                                         quick_search_answer = None

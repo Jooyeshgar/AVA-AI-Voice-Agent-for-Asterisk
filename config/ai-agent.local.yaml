@@ -184,6 +184,9 @@ pipelines:
         jev_fast_faq:
           tool_routes: true
           decisions_url: http://127.0.0.1:8880/openrouter/alpha/decisions
+          pending_greeting_stt_wav: /app/data/ambient/pipeline10-kore/jev-short-cues--greeting-one-moment.wav
+          pending_stt_wavs:
+            - /app/data/ambient/pipeline10-kore/jev-short-cues--one-moment.wav
       tts:
         tts_base_url: http://127.0.0.1:8880/openrouter/v1/audio/speech?local_fallback=off
         tts_model: google/gemini-3.8-flash-lite-tts
