@@ -83,6 +83,13 @@ def spoken_command(text: str, *, has_pending_reply: bool = False) -> str | None:
         text,
     ):
         return "resume"
+    if re.fullmatch(
+        r"(?:الو )?(?:(?:یک دو سه|۱ ۲ ۳|1 2 3) )?(?:(?:هنوز )?هستی(?:د|ن)?|"
+        r"صدای من(?: رو| را)? (?:داری(?:د|ن)?|می شنوی(?:د|ن)?)|"
+        r"صدام(?:و| رو)? (?:داری(?:د|ن)?|می شنوی(?:د|ن)?))",
+        text,
+    ):
+        return "presence"
     if has_pending_reply and re.fullmatch(
         r"(?:خب )?(?:بفرمایید|بگو|بگید|بگویید|چی شد|"
         r"(?:صدات(?:ون)? )?قطع شد(?:ی|ید|ین)?|صدات(?:ون)? رفت|الو|بله بفرمایید)",
@@ -426,7 +433,8 @@ class DuplexStateMachine:
 class EchoLeakageGuard:
     """Detects speakerphone self-echo of the assistant's own 8kHz TTS audio."""
 
-    MAX_RING_BYTES = 3840  # 240ms at 8kHz slin16
+    MAX_LAG_SAMPLES = 2560  # 320ms at 8kHz
+    MAX_RING_BYTES = (MAX_LAG_SAMPLES + 480) * 2
 
     def __init__(self) -> None:
         self._ring = bytearray()
@@ -453,48 +461,31 @@ class EchoLeakageGuard:
         *,
         corr_threshold: float = 0.78,
     ) -> bool:
-        if not in_pcm_8k or not out_pcm_8k or len(out_pcm_8k) < 640 or len(in_pcm_8k) < 160:
+        if len(in_pcm_8k) < 160 or len(out_pcm_8k) < len(in_pcm_8k):
             return False
         import numpy as np
 
-        in_usable = in_pcm_8k[: len(in_pcm_8k) - (len(in_pcm_8k) & 1)]
-        out_usable = out_pcm_8k[: len(out_pcm_8k) - (len(out_pcm_8k) & 1)]
-        x_full = np.frombuffer(in_usable, dtype=np.int16).astype(np.float32)
-        y_full = np.frombuffer(out_usable, dtype=np.int16).astype(np.float32)
-        if x_full.size < 80 or y_full.size < 320:
+        x = np.frombuffer(in_pcm_8k[:len(in_pcm_8k) & ~1], dtype="<i2").astype(np.float64)
+        y = np.frombuffer(out_pcm_8k[:len(out_pcm_8k) & ~1], dtype="<i2").astype(np.float64)
+        n = x.size
+        x -= float(x.mean())
+        input_power = float(np.dot(x, x))
+        if input_power < n * 150.0**2:
             return False
-        x_full -= float(np.mean(x_full))
-        y_full -= float(np.mean(y_full))
-        in_rms = float(np.sqrt(np.mean(x_full * x_full)))
-        out_rms = float(np.sqrt(np.mean(y_full * y_full)))
-        if out_rms < 350.0 or in_rms < 150.0 or in_rms > out_rms * 1.15:
+
+        y = y[-(EchoLeakageGuard.MAX_LAG_SAMPLES + n):]
+        # Compare against each aligned segment. Silence elsewhere in the reference
+        # and a handset's gain or DC bias must not mask a matching echo.
+        sums = np.concatenate(([0.0], np.cumsum(y)))
+        squares = np.concatenate(([0.0], np.cumsum(y * y)))
+        window_sums = sums[n:] - sums[:-n]
+        window_power = squares[n:] - squares[:-n] - window_sums**2 / n
+        candidates = (window_power >= n * 250.0**2) & (input_power <= window_power * 1.25**2)
+        if not np.any(candidates):
             return False
-        x = x_full[::2]
-        y = y_full[::2]
-        n = int(x.size)
-        if y.size <= n + 80:
-            return False
-        norm_x = float(np.linalg.norm(x))
-        if norm_x < 1e-6:
-            return False
-        min_seg_norm = 250.0 * math.sqrt(n)
-        end_offset = y.size - n
-        best = 0.0
-        # Incoming frame matches outbound audio emitted (offset) samples earlier in y,
-        # so scan recent-to-older offsets corresponding to 20ms..200ms echo lag.
-        start_lag = max(0, end_offset - 800)
-        stop_lag = max(0, end_offset - 80)
-        for pos in range(start_lag, stop_lag + 1, 2):
-            seg = y[pos : pos + n]
-            norm_s = float(np.linalg.norm(seg))
-            if norm_s < min_seg_norm:
-                continue
-            corr = abs(float(np.dot(x, seg)) / (norm_x * norm_s))
-            if corr > best:
-                best = corr
-                if best >= corr_threshold:
-                    return True
-        return best >= corr_threshold
+        cross = np.correlate(y, x, mode="valid")
+        return bool(np.any(cross[candidates]**2 >= corr_threshold**2 * input_power * window_power[candidates]))
+
 
 
 class CallerVoiceProfile:

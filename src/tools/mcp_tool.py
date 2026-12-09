@@ -47,6 +47,7 @@ class MCPToolBehavior:
     timeout_ms: Optional[int] = None
     slow_response_threshold_ms: Optional[int] = None
     slow_response_message: Optional[str] = None
+    internal_extensions: Optional[Dict[str, Dict[str, str]]] = None
 
 
 class MCPTool(Tool):

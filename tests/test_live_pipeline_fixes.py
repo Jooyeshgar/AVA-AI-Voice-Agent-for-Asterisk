@@ -563,7 +563,11 @@ async def test_serial_fallback_interruption_does_not_duplicate_user_history(monk
 
 
 @pytest.mark.asyncio
-async def test_agent_replace_hangup_policy_guards_jev_quick_farewell(monkeypatch):
+@pytest.mark.parametrize(("marker", "farewell_allowed"), [
+    ("خداحافظ نهایی", False),
+    ("خدانگهدار", True),
+])
+async def test_live_persian_farewell_respects_agent_replace_policy(monkeypatch, marker, farewell_allowed):
     engine = _build_engine(monkeypatch, overlap=False)
     engine.streaming_playback_manager = _FakePlaybackManager()
     terminate_mock = AsyncMock(return_value=True)
@@ -613,17 +617,19 @@ async def test_agent_replace_hangup_policy_guards_jev_quick_farewell(monkeypatch
             "hangup_call": {
                 "policy": {
                     "mode": "normal",
-                    "markers": {"end_call": ["خداحافظ نهایی"]},
+                    "markers": {"end_call": [marker]},
                 }
             }
         }
     }
 
+    llm = _JevFarewellLLM()
     res = _StubResolution(
         stt_adapter=stt,
-        llm_adapter=_JevFarewellLLM(),
+        llm_adapter=llm,
         tts_adapter=_FastTTS(),
         stt_options={"streaming": True, "telephone_live_turns": True},
+        llm_options={"jev_fast_faq": {"farewell": True}},
     )
     monkeypatch.setattr(engine.pipeline_orchestrator, "get_pipeline", lambda *a, **k: res)
     monkeypatch.setattr(
@@ -642,15 +648,20 @@ async def test_agent_replace_hangup_policy_guards_jev_quick_farewell(monkeypatch
     runner = asyncio.create_task(engine._pipeline_runner(call_id))
     try:
         await asyncio.wait_for(stt.started.wait(), timeout=2.0)
-        await stt.results.put("بدرود")
-        await asyncio.wait_for(retry_called.wait(), timeout=2.0)
-        await engine._pipeline_queues[call_id].put(None)
-        await asyncio.wait_for(runner, timeout=2.0)
-        terminate_mock.assert_not_awaited()
-        assert any(
-            m.get("role") == "assistant" and m.get("content") == "در خدمتم."
-            for m in session.conversation_history
-        )
+        await stt.results.put("باشه فعلا خدا نگه دار")
+        if farewell_allowed:
+            await asyncio.wait_for(runner, timeout=2.0)
+            terminate_mock.assert_awaited_once()
+            assert llm.calls == 0
+        else:
+            await asyncio.wait_for(retry_called.wait(), timeout=2.0)
+            await engine._pipeline_queues[call_id].put(None)
+            await asyncio.wait_for(runner, timeout=2.0)
+            terminate_mock.assert_not_awaited()
+            assert any(
+                m.get("role") == "assistant" and m.get("content") == "در خدمتم."
+                for m in session.conversation_history
+            )
     finally:
         if not runner.done():
             runner.cancel()
@@ -853,27 +864,35 @@ async def test_supplier_followup_uses_ordinals_only_for_verified_spoken_order(mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("partial", "allow_lookup", "expect_cue"), [
-    ("خیلی خوب باشه دستت درد نکنه", True, False),
-    ("خدافظ", True, False),
-    ("بدرود", True, False),
-    ("آیا کلسیم کلراید دارید؟", False, False),
-    ("آیا کلسیم کلراید دارید؟", True, True),
+@pytest.mark.parametrize(("partial", "allow_lookup", "expect_cue", "interrupt_cue", "slow_final"), [
+    ("خیلی خوب باشه دستت درد نکنه", True, False, False, False),
+    ("خدافظ", True, False, False, False),
+    ("بدرود", True, False, False, False),
+    ("آیا کلسیم کلراید دارید؟", False, False, False, False),
+    ("آیا کلسیم کلراید دارید؟", True, True, False, False),
+    ("خیلی خب اوسیلوسکوپ چی دارین؟", True, True, True, False),
+    ("شماره داخلی همکارتون چنده؟", False, True, False, True),
+    ("بله بله", False, False, False, True),
 ])
-async def test_pending_stt_cue_requires_an_authorized_search(monkeypatch, partial, allow_lookup, expect_cue):
+async def test_pending_stt_cue_requires_an_authorized_search(
+    monkeypatch, partial, allow_lookup, expect_cue, interrupt_cue, slow_final,
+):
     engine = _build_engine(monkeypatch)
     engine.streaming_playback_manager = _FakePlaybackManager()
     cue_played = asyncio.Event()
     packets = asyncio.Queue()
+    requested = asyncio.Queue()
     tool_name = "mcp_jooyeshgar_search_suppliers"
 
     class PendingSTT(STTComponent):
         def __init__(self):
             self.partial = partial
+            self.final = ""
 
         async def transcribe(self, call_id, audio_pcm16, sample_rate_hz, options):
             packets.put_nowait(None)
-            return ""
+            final, self.final = self.final, ""
+            return final
 
         def pop_partial(self, call_id):
             value, self.partial = self.partial, ""
@@ -900,6 +919,7 @@ async def test_pending_stt_cue_requires_an_authorized_search(monkeypatch, partia
 
     class SilentLLM(LLMComponent):
         async def generate(self, call_id, transcript, context, options):
+            requested.put_nowait(transcript)
             return LLMResponse(text="", tool_calls=[])
 
     class SilentTTS(TTSComponent):
@@ -910,7 +930,10 @@ async def test_pending_stt_cue_requires_an_authorized_search(monkeypatch, partia
     resolution = _StubResolution(
         stt_adapter=PendingSTT(), llm_adapter=SilentLLM(), tts_adapter=SilentTTS(),
         stt_options={"streaming": False, "telephone_live_turns": True, "chunk_ms": 80},
-        llm_options={"jev_fast_faq": {"search": True, "search_ack": {"pending_wavs": ["/tmp/cue.wav"]}}},
+        llm_options={"jev_fast_faq": {
+            "search": True, "search_ack": {"pending_wavs": ["/tmp/cue.wav"]},
+            "slow_question_ack": {"pending_final": slow_final},
+        }},
     )
     monkeypatch.setattr(engine.pipeline_orchestrator, "get_pipeline", lambda *a, **k: resolution)
     monkeypatch.setattr(engine.transport_orchestrator, "get_context_config", lambda *a, **k: SimpleNamespace(
@@ -930,6 +953,12 @@ async def test_pending_stt_cue_requires_an_authorized_search(monkeypatch, partia
             await packets.get()
             if expect_cue:
                 await cue_played.wait()
+                if interrupt_cue:
+                    session.vad_state["pipeline_stt_cue"]["cancelled"].set()
+                    session.vad_state["pipeline_barge_epoch"] = 1
+                    resolution.stt_adapter.final = partial
+                    await input_queue.put(bytes(2560))
+                    assert await requested.get() == partial
             else:
                 await asyncio.sleep(0.05)
             await input_queue.put(None)
@@ -1007,6 +1036,530 @@ async def test_supplier_search_reports_evidence_without_stock_claims(monkeypatch
         assert requested == [query]
         assert expected in answer
         assert all(word not in answer for word in ("بله", "موجوده", "نداریم", "کتاب‌فروش"))
+    finally:
+        if not runner.done():
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("transcript", "expected", "should_call_llm", "quick_transfer"), [
+    ("یک دو سه هستی", "بله، صداتون رو دارم. بفرمایید.", False, False),
+    ("منو وصل کنید به آقای مظلوم", "نتونستم تماس رو وصل کنم. بفرمایید، چطور می‌تونم کمکتون کنم؟", True, False),
+    ("وصلم کنید به آقای مظلوم", "نتونستم تماس رو وصل کنم. بفرمایید، چطور می‌تونم کمکتون کنم؟", False, True),
+])
+async def test_quick_spoken_reply_for_presence_and_failed_transfer(
+    monkeypatch, transcript, expected, should_call_llm, quick_transfer,
+):
+    engine = _build_engine(monkeypatch, overlap=False)
+    engine.streaming_playback_manager = _FakePlaybackManager()
+    stt = _ResultStreamingStubSTT()
+    spoken = asyncio.Queue()
+    generated = []
+    registry = ToolRegistry.isolated()
+    registry.register_instance(_DummyTool("blind_transfer", {"status": "failed", "message": "Test failure"}))
+    call_id = "short-spoken-reply"
+    session = CallSession(call_id=call_id, caller_channel_id=call_id)
+    session.pipeline_name = "p10"
+    session.context_name = "receptionist"
+    session.tool_runtime_registry = registry
+    session.allowed_tools = ["blind_transfer"]
+    if quick_transfer:
+        session.tool_runtime_config = {"tools": {"transfer": {
+            "enabled": True, "destinations": {"mazloom": {"type": "extension", "target": "14"}},
+        }}}
+
+    class TransferLLM(LLMComponent):
+        async def generate(self, call_id, text, context, options):
+            generated.append(text)
+            return LLMResponse(text="", tool_calls=[{
+                "id": "test-transfer", "name": "blind_transfer",
+                "parameters": {"destination": "mazloom"},
+            }])
+
+    class CaptureTTS(TTSComponent):
+        supports_streaming = True
+
+        async def synthesize(self, call_id, text, options):
+            spoken.put_nowait(text)
+            yield b"\xff" * 160
+
+    resolution = _StubResolution(
+        stt_adapter=stt, llm_adapter=TransferLLM(), tts_adapter=CaptureTTS(),
+        stt_options={"streaming": True, "telephone_live_turns": True},
+        llm_options={"jev_fast_faq": {"transfer_aliases": {"mazloom": ["مظلوم"]}}}
+        if quick_transfer else {},
+    )
+    monkeypatch.setattr(engine.pipeline_orchestrator, "get_pipeline", lambda *a, **k: resolution)
+    monkeypatch.setattr(engine.transport_orchestrator, "get_context_config", lambda *a, **k: SimpleNamespace(
+        prompt=None, greeting=None, tools=session.allowed_tools, disable_global_in_call_tools=[],
+    ))
+    await engine.session_store.upsert_call(session)
+    input_queue = engine._pipeline_queues[call_id] = asyncio.Queue()
+    engine._pipeline_forced[call_id] = True
+    runner = asyncio.create_task(engine._pipeline_runner(call_id))
+    try:
+        async with asyncio.timeout(3):
+            await stt.started.wait()
+            stt.results.put_nowait(transcript)
+            assert await spoken.get() == expected
+            assert generated == ([transcript] if should_call_llm else [])
+            await input_queue.put(None)
+            await runner
+    finally:
+        if not runner.done():
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_quick_transfer_announces_before_handoff_without_cloud(monkeypatch):
+    from src.tools.telephony.unified_transfer import UnifiedTransferTool
+
+    engine = _build_engine(monkeypatch)
+    engine.streaming_playback_manager = _FakePlaybackManager()
+    stt = _ResultStreamingStubSTT()
+    drain_started = asyncio.Event()
+    release_announcement = asyncio.Event()
+    commit_started = asyncio.Event()
+    message = "الان وصلتون می‌کنم به واحد فروش."
+
+    class NoCloudLLM(LLMComponent):
+        supports_streaming = True
+
+        async def generate(self, call_id, text, context, options):
+            pytest.fail("A known transfer must not wait for the LLM")
+
+        async def generate_stream(self, call_id, text, context, options):
+            pytest.fail("A known transfer must not start LLM streaming")
+            yield ""
+
+    class NoCloudTTS(TTSComponent):
+        async def synthesize(self, call_id, text, options):
+            pytest.fail("A known announcement must use the recorded audio")
+            yield b""
+
+    call_id = "fast-transfer-performance"
+    session = CallSession(call_id=call_id, caller_channel_id=call_id)
+    session.pipeline_name = "p10"
+    session.context_name = "receptionist"
+    session.allowed_tools = ["blind_transfer"]
+    session.tool_runtime_registry = ToolRegistry.isolated()
+    session.tool_runtime_registry.register_instance(UnifiedTransferTool())
+    session.tool_runtime_config = {"tools": {"transfer": {
+        "enabled": True,
+        "defer_until_playback_complete": True,
+        "destinations": {"sales": {
+            "type": "ringgroup", "target": "601", "dialplan_context": "ava-to-issabel",
+            "handoff": {"mode": "custom", "message": message},
+        }},
+    }}}
+    resolution = _StubResolution(
+        stt_adapter=stt, llm_adapter=NoCloudLLM(), tts_adapter=NoCloudTTS(),
+        stt_options={"streaming": True, "telephone_live_turns": True},
+        llm_options={"jev_fast_faq": {
+            "transfer_aliases": {"sales": ["واحد فروش"]},
+            "transfer_wavs": {message: "/local/transfer-sales.wav"},
+        }},
+    )
+    monkeypatch.setattr(engine.pipeline_orchestrator, "get_pipeline", lambda *a, **k: resolution)
+    monkeypatch.setattr(engine.transport_orchestrator, "get_context_config", lambda *a, **k: SimpleNamespace(
+        prompt=None, greeting=None, tools=session.allowed_tools, disable_global_in_call_tools=[],
+    ))
+    load = Mock(return_value=[b"recorded-start", b"recorded-tail"])
+    play = AsyncMock(return_value="announcement")
+
+    async def wait_for_announcement(*args, **kwargs):
+        drain_started.set()
+        await release_announcement.wait()
+        return True
+
+    async def commit(call_id, target_session, *, expected_action_id):
+        assert release_announcement.is_set()
+        assert target_session.pending_deferred_transfer["target"] == "601"
+        assert expected_action_id == target_session.pending_deferred_transfer["id"]
+        commit_started.set()
+        return True
+
+    monkeypatch.setattr(engine, "_load_local_audio_frames", load)
+    monkeypatch.setattr(engine.playback_manager, "play_audio", play)
+    monkeypatch.setattr(engine.playback_manager, "wait_for_playback_end", wait_for_announcement)
+    monkeypatch.setattr(engine, "_commit_pending_deferred_transfer_for_call", commit)
+    await engine.session_store.upsert_call(session)
+    input_queue = engine._pipeline_queues[call_id] = asyncio.Queue()
+    engine._pipeline_forced[call_id] = True
+    runner = asyncio.create_task(engine._pipeline_runner(call_id))
+    try:
+        await asyncio.wait_for(stt.started.wait(), timeout=2)
+        stt.results.put_nowait("به واحد فروش وصلم کنید")
+        # A generous execution bound catches accidentally awaiting an external
+        # operation. The test checks ordering without sleeping for audio duration.
+        await asyncio.wait_for(drain_started.wait(), timeout=1)
+        load.assert_called_once_with("/local/transfer-sales.wav", "mulaw", 8000)
+        play.assert_awaited_once_with(call_id, b"recorded-startrecorded-tail", "pipeline-transfer")
+        assert not commit_started.is_set()
+        release_announcement.set()
+        await asyncio.wait_for(commit_started.wait(), timeout=1)
+        await input_queue.put(None)
+        await asyncio.wait_for(runner, timeout=2)
+    finally:
+        if not runner.done():
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("lookup_slow", "internal"), [(False, False), (True, False), (False, True)])
+async def test_caller_lookup_before_greeting_and_confirmed_buy_offer(monkeypatch, lookup_slow, internal):
+    from src.tools.jooyeshgar_mcp import BUY_OFFER, CALLER_LOOKUP, JooyeshgarBuyOffer, JooyeshgarCallerLookup
+    from tests.test_jooyeshgar_mcp import make_tool
+
+    engine = _build_engine(monkeypatch, overlap=False)
+    engine.streaming_playback_manager = _FakePlaybackManager()
+    stt = _ResultStreamingStubSTT()
+    spoken = asyncio.Queue()
+    requested = []
+    lookup, lookup_call = make_tool(JooyeshgarCallerLookup, CALLER_LOOKUP, {
+        "structuredContent": {"known": True, "first_name": "رضا"},
+    })
+    if internal:
+        from dataclasses import replace
+        lookup._behavior = replace(lookup._behavior, internal_extensions={
+            "13": {"caller_name": "AI", "label": "خط هوش مصنوعی"},
+        })
+    buy, buy_call = make_tool(JooyeshgarBuyOffer, BUY_OFFER, {
+        "structuredContent": {"message": "درخواست برای بررسی ثبت شد."},
+    })
+
+    async def lookup_never_finishes(**kwargs):
+        await asyncio.Future()
+
+    if lookup_slow:
+        lookup_call.side_effect = lookup_never_finishes
+
+    class PurchaseLLM(LLMComponent):
+        async def generate(self, call_id, text, context, options):
+            requested.append(text)
+            return LLMResponse(text="", tool_calls=[{
+                "id": "request-draft", "name": BUY_OFFER,
+                "parameters": {"title": "اسیلوسکوپ", "first_name": "رضا"},
+            }])
+
+    class CaptureTTS(TTSComponent):
+        async def synthesize(self, call_id, text, options):
+            spoken.put_nowait(text)
+            yield b"\xff" * 320
+
+    call_id = "jooyeshgar-start-and-buy"
+    session = CallSession(call_id=call_id, caller_channel_id=call_id, caller_number="09121234567")
+    if internal:
+        session.caller_number = "13"
+        session.caller_name = "AI"
+        session.caller_channel_name = "PJSIP/company-pbx-00000001"
+    session.pipeline_name = "p10"
+    session.context_name = "receptionist"
+    session.tool_runtime_registry = ToolRegistry.isolated()
+    session.tool_runtime_registry.register_instance(lookup)
+    session.tool_runtime_registry.register_instance(buy)
+    resolution = _StubResolution(
+        stt_adapter=stt, llm_adapter=PurchaseLLM(), tts_adapter=CaptureTTS(),
+        stt_options={"streaming": True, "telephone_live_turns": True},
+    )
+    monkeypatch.setattr(engine.pipeline_orchestrator, "get_pipeline", lambda *a, **k: resolution)
+    monkeypatch.setattr(engine.transport_orchestrator, "get_context_config", lambda *a, **k: SimpleNamespace(
+        prompt=None, greeting="جویشگر بفرمایید", tools=[BUY_OFFER], pre_call_tools=[CALLER_LOOKUP],
+        disable_global_in_call_tools=[], tool_wait_ux=None,
+    ))
+    await engine.session_store.upsert_call(session)
+    input_queue = engine._pipeline_queues[call_id] = asyncio.Queue()
+    engine._pipeline_forced[call_id] = True
+    runner = asyncio.create_task(engine._pipeline_runner(call_id))
+    try:
+        async with asyncio.timeout(3):
+            hello = await spoken.get()
+            assert hello == ("جویشگر بفرمایید" if lookup_slow or internal else "سلام رضا. جویشگر بفرمایید")
+            if internal:
+                lookup_call.assert_not_awaited()
+                await stt.started.wait()
+                stt.results.put_nowait("سلام شماره منو میشناسی")
+                assert "داخلی" in await spoken.get()
+                buy_call.assert_not_awaited()
+                assert requested == []
+            else:
+                lookup_call.assert_awaited_once()
+            if not lookup_slow and not internal:
+                await stt.started.wait()
+                stt.results.put_nowait("ثبت درخواست خرید اسیلوسکوپ")
+                assert "اضافه کنید؟" in await spoken.get()
+                buy_call.assert_not_awaited()
+                while not session.conversation_history[-1]["content"].endswith("اضافه کنید؟"):
+                    await asyncio.sleep(0)
+                stt.results.put_nowait("نه همین کافیه")
+                assert "برای بررسی ثبت کنم" in await spoken.get()
+                buy_call.assert_not_awaited()
+                while not session.conversation_history[-1]["content"].endswith("بله یا نه؟"):
+                    await asyncio.sleep(0)
+                stt.results.put_nowait("بله، سلام.")
+                clarification = await spoken.get()
+                assert "درست نشنیدم" in clarification
+                assert "بله، لطفاً ثبتش بکنید" in clarification
+                buy_call.assert_not_awaited()
+                while not session.conversation_history[-1]["content"].endswith("ثبتش بکنید»."):
+                    await asyncio.sleep(0)
+                stt.results.put_nowait("ثبت کن")
+                assert "برای بررسی ثبت شد" in await spoken.get()
+                buy_call.assert_awaited_once()
+                assert requested == []
+            await input_queue.put(None)
+            await runner
+    finally:
+        if not runner.done():
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("registered", "initial_miss", "retry_fails"), [
+    (False, False, False), (True, False, False), (True, True, False), (True, True, True),
+])
+async def test_ready_greeting_and_local_identity_audio_do_not_wait_for_lookup(
+    monkeypatch, registered, initial_miss, retry_fails,
+):
+    from src.tools.jooyeshgar_mcp import (
+        CALLER_KNOWN, CALLER_LOOKUP, FIRST_NAME, INTERNAL_EXTENSION, INTERNAL_LABEL,
+        JooyeshgarCallerLookup, caller_identity_reply,
+    )
+    from tests.test_jooyeshgar_mcp import make_tool
+
+    engine = _build_engine(monkeypatch, overlap=True)
+    playback = engine.streaming_playback_manager = _FakePlaybackManager()
+    stt = _ResultStreamingStubSTT()
+    started, release, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    identity = (
+        {CALLER_KNOWN: "yes", FIRST_NAME: "نام نمونه"}
+        if registered else {INTERNAL_EXTENSION: "13", INTERNAL_LABEL: "خط هوش مصنوعی"}
+    )
+    prompts = asyncio.Queue()
+    spoken = asyncio.Queue()
+    account_question = "آیا من کانسی توی جویشگر دارم؟"
+    name_question = "سلام، اسم فامیلی منو می‌دونید چیه؟"
+    followup_question = "یعنی که این شماره ثبت نشده توی سایتتون"
+    normal_answer = "بفرمایید در خدمتم."
+    question = "شماره منو می‌شناسی؟"
+    answer = caller_identity_reply(question, identity)
+
+    async def lookup(call_id, session):
+        started.set()
+        await release.wait()
+        session.pre_call_results = {} if initial_miss else identity
+        completed.set()
+        return session.pre_call_results
+
+    class StubLLM(LLMComponent):
+        supports_streaming = True
+
+        async def generate(self, call_id, text, context, options):
+            pytest.fail("The directory response must not call the LLM")
+
+        async def generate_stream(self, call_id, text, context, options):
+            assert registered and text not in (question, account_question, followup_question, name_question, "بله بله")
+            prompts.put_nowait(options["system_prompt"])
+            yield normal_answer
+
+    class StubTTS(TTSComponent):
+        async def synthesize(self, call_id, text, options):
+            assert registered
+            spoken.put_nowait(text)
+            yield b"answer"
+
+    call_id = "parallel-lookup"
+    greeting = "جویشگر بفرمایید"
+    session = CallSession(
+        call_id=call_id, caller_channel_id=call_id, caller_number="09121234567" if registered else "13",
+    )
+    session.pipeline_name = "p10"
+    session.context_name = "receptionist"
+    session.tool_runtime_registry = ToolRegistry.isolated()
+    wire = (
+        {"isError": True} if retry_fails
+        else {"structuredContent": {"known": True, "first_name": "نام نمونه"}}
+    )
+    lookup_tool, lookup_call = make_tool(JooyeshgarCallerLookup, CALLER_LOOKUP, wire)
+    session.tool_runtime_registry.register_instance(lookup_tool)
+    resolution = _StubResolution(
+        stt_adapter=stt, llm_adapter=StubLLM(), tts_adapter=StubTTS(),
+        stt_options={"streaming": True, "telephone_live_turns": True},
+        llm_options={"jev_fast_faq": {"quick_wavs": {answer: "/local/identity.wav"}}} if not registered else {},
+    )
+    monkeypatch.setattr(engine, "_execute_pre_call_tools", lookup)
+    monkeypatch.setattr(engine, "_load_local_audio_frames", lambda path, *a: {
+        "/local/welcome.wav": [b"welcome"], "/local/identity.wav": [b"identity"],
+    }[path])
+    monkeypatch.setattr(engine.pipeline_orchestrator, "get_pipeline", lambda *a, **k: resolution)
+    monkeypatch.setattr(engine.transport_orchestrator, "get_context_config", lambda *a, **k: SimpleNamespace(
+        prompt=None, greeting=greeting, tools=[], pre_call_tools=[CALLER_LOOKUP],
+        disable_global_in_call_tools=[], tool_wait_ux={"greeting_clip": {
+            "text": greeting, "wav": "/local/welcome.wav", "parallel_caller_lookup": True,
+        }},
+    ))
+    await engine.session_store.upsert_call(session)
+    input_queue = engine._pipeline_queues[call_id] = asyncio.Queue()
+    engine._pipeline_forced[call_id] = True
+    runner = asyncio.create_task(engine._pipeline_runner(call_id))
+    try:
+        async with asyncio.timeout(3):
+            await started.wait()
+            while call_id not in playback.active_streams:
+                await asyncio.sleep(0)
+            assert await playback.active_streams[call_id]["queue"].get() == b"welcome"
+            assert not completed.is_set()
+            await stt.started.wait()
+            if registered:
+                stt.results.put_nowait("ساعت کاریتون چنده؟")
+                prompt = await prompts.get()
+                assert "نتیجهٔ جست‌وجوی حساب در دسترس نیست" in prompt
+                assert await spoken.get() == normal_answer
+            release.set()
+            await completed.wait()
+            if registered:
+                stt.results.put_nowait("آدرس شرکت کجاست؟")
+                prompt = await prompts.get()
+                expected = (
+                    "نتیجهٔ جست‌وجوی حساب در دسترس نیست" if initial_miss
+                    else "شمارهٔ ورودی با یک حساب در جویشگر تطبیق دارد"
+                )
+                assert expected in prompt
+                assert ('"registered_name": "نام نمونه"' in prompt) == (not initial_miss)
+                assert f'"caller_number": "{session.caller_number}"' in prompt
+                assert await spoken.get() == (
+                    normal_answer if initial_miss else f"نام نمونه عزیز، {normal_answer}"
+                )
+                inline_answer = (
+                    "نتیجهٔ استعلام این شماره رو ندارم" if retry_fails
+                    else "به یک حساب در جویشگر وصله"
+                )
+                stt.results.put_nowait(account_question)
+                assert inline_answer in await spoken.get()
+                stt.results.put_nowait("بله بله")
+                stt.results.put_nowait(followup_question)
+                assert inline_answer in await spoken.get()
+                assert prompts.empty()
+                if initial_miss:
+                    lookup_call.assert_awaited_once()
+                    assert lookup_call.await_args.kwargs["arguments"] == {"caller_number": session.caller_number}
+                else:
+                    lookup_call.assert_not_awaited()
+                stt.results.put_nowait("ساعت کاری بخش فروش چنده؟")
+                await prompts.get()
+                assert await spoken.get() == (
+                    f"نام نمونه عزیز، {normal_answer}" if initial_miss and not retry_fails else normal_answer
+                )
+                stt.results.put_nowait("آدرس بخش فروش کجاست؟")
+                await prompts.get()
+                assert await spoken.get() == normal_answer
+                if not retry_fails:
+                    stt.results.put_nowait(name_question)
+                    assert "نام ثبت‌شده برای شمارهٔ این تماس نام نمونه است" in await spoken.get()
+                    assert prompts.empty()
+            if not retry_fails:
+                stt.results.put_nowait(question)
+                if registered:
+                    assert await spoken.get() == answer
+                while session.conversation_history[-1].get("content") != answer:
+                    await asyncio.sleep(0)
+            if registered and not initial_miss:
+                stt.results.put_nowait("نه اسم کامل من رضا احمدی است")
+                assert "برای همین تماس اسم‌تون رو رضا احمدی" in await spoken.get()
+                stt.results.put_nowait("شماره تماس جایگزین ۰۹۱۲ ۳۴۵ ۶۷۸۹ هست")
+                assert "شمارهٔ جایگزین رو برای همین مکالمه گرفتم" in await spoken.get()
+                stt.results.put_nowait("آدرس بخش فروش رو میگید؟")
+                prompt = await prompts.get()
+                assert '"name_for_this_call": "رضا احمدی"' in prompt
+                assert '"registered_name": "نام نمونه"' in prompt
+                assert '"alternate_contact_number_for_this_call": "09123456789"' in prompt
+                assert f'"caller_number": "{session.caller_number}"' in prompt
+                assert await spoken.get() == normal_answer
+                stt.results.put_nowait(name_question)
+                assert "اسم شما رو رضا احمدی دارم" in await spoken.get()
+                stt.results.put_nowait("شماره تماس جایگزین چنده")
+                assert "شمارهٔ تماس جایگزین این مکالمه اینه" in await spoken.get()
+                assert session.caller_number == "09121234567"
+                assert session.pre_call_results == identity
+            await input_queue.put(None)
+            await runner
+    finally:
+        if not runner.done():
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slow_answer", [False, True])
+async def test_live_question_cue_only_plays_when_answer_is_slow(monkeypatch, slow_answer):
+    engine = _build_engine(monkeypatch)
+    engine.streaming_playback_manager = _FakePlaybackManager()
+    monkeypatch.setattr(engine, "_load_local_audio_frames", lambda *args: [b"cue"])
+    stt = _ResultStreamingStubSTT()
+    cue_started = asyncio.Event()
+    real_ack = engine._play_pipeline_early_ack
+
+    async def observe_ack(*args, **kwargs):
+        kwargs["started"] = cue_started
+        return await real_ack(*args, **kwargs)
+
+    ack = AsyncMock(side_effect=observe_ack)
+    monkeypatch.setattr(engine, "_play_pipeline_early_ack", ack)
+    tts_started = asyncio.Event()
+    answer = "می‌تونم ساعت کاری بخش اداری رو بگم."
+
+    class QuestionLLM(LLMComponent):
+        supports_streaming = True
+
+        async def generate(self, call_id, text, context, options):
+            pytest.fail("The live pipeline should stream the answer")
+
+        async def generate_stream(self, call_id, text, context, options):
+            if slow_answer:
+                await cue_started.wait()
+            yield answer
+
+    class QuestionTTS(TTSComponent):
+        async def synthesize(self, call_id, text, options):
+            tts_started.set()
+            yield b"answer"
+
+    call_id = "ordinary-slow-question"
+    session = CallSession(call_id=call_id, caller_channel_id=call_id)
+    session.pipeline_name = "p10"
+    session.context_name = "receptionist"
+    resolution = _StubResolution(
+        stt_adapter=stt, llm_adapter=QuestionLLM(), tts_adapter=QuestionTTS(),
+        stt_options={"streaming": True, "telephone_live_turns": True},
+        llm_options={"jev_fast_faq": {
+            "search": True,
+            "slow_question_ack": {"delay_ms": 300, "wavs": ["/local/cue.wav"]},
+        }},
+    )
+    monkeypatch.setattr(engine.pipeline_orchestrator, "get_pipeline", lambda *a, **k: resolution)
+    monkeypatch.setattr(engine.transport_orchestrator, "get_context_config", lambda *a, **k: SimpleNamespace(
+        prompt=None, greeting=None, tools=[], disable_global_in_call_tools=[],
+        tool_wait_ux={"filler_enabled": True},
+    ))
+    await engine.session_store.upsert_call(session)
+    input_queue = engine._pipeline_queues[call_id] = asyncio.Queue()
+    engine._pipeline_forced[call_id] = True
+    runner = asyncio.create_task(engine._pipeline_runner(call_id))
+    try:
+        async with asyncio.timeout(3):
+            await stt.started.wait()
+            stt.results.put_nowait("شماره همکارتون چنده؟")
+            await tts_started.wait()
+            input_queue.put_nowait(None)
+            await runner
+        ack.assert_awaited_once()
+        assert ack.await_args.kwargs["wav_paths"] == ("/local/cue.wav",)
+        assert ack.await_args.kwargs["delay_ms"] == 300
+        assert cue_started.is_set() is slow_answer
     finally:
         if not runner.done():
             runner.cancel()

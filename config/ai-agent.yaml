@@ -960,6 +960,94 @@ tools:
     ringgroup_context: ext-group
     technology: PJSIP
     destinations:
+      customer_services:
+        type: ringgroup
+        target: '600'
+        dialplan_context: ava-to-issabel
+        description: خدمات مشتریان
+        handoff:
+          mode: custom
+          message: الان وصلتون می‌کنم به خدمات مشتریان.
+      sales:
+        type: ringgroup
+        target: '601'
+        dialplan_context: ava-to-issabel
+        description: واحد فروش
+        handoff:
+          mode: custom
+          message: الان وصلتون می‌کنم به واحد فروش.
+      support:
+        type: ringgroup
+        target: '602'
+        dialplan_context: ava-to-issabel
+        description: واحد پشتیبانی
+        handoff:
+          mode: custom
+          message: الان وصلتون می‌کنم به واحد پشتیبانی.
+      finance:
+        type: ringgroup
+        target: '603'
+        dialplan_context: ava-to-issabel
+        description: واحد مالی
+        handoff:
+          mode: custom
+          message: الان وصلتون می‌کنم به بخش مالی.
+      aminzadeh:
+        type: extension
+        target: '12'
+        dialplan_context: ava-to-issabel
+        description: امین‌زاده (داخلی ۱۲)
+        handoff:
+          mode: custom
+          message: الان وصلتون می‌کنم به امین‌زاده.
+      mazloom:
+        type: extension
+        target: '14'
+        dialplan_context: ava-to-issabel
+        description: مظلوم (داخلی ۱۴)
+        handoff:
+          mode: custom
+          message: الان وصلتون می‌کنم به مظلوم.
+      raddanipour:
+        type: extension
+        target: '16'
+        dialplan_context: ava-to-issabel
+        description: ردانی‌پور (داخلی ۱۶)
+        handoff:
+          mode: custom
+          message: الان وصلتون می‌کنم به ردانی‌پور.
+      bandi:
+        type: extension
+        target: '17'
+        dialplan_context: ava-to-issabel
+        description: بندی (داخلی ۱۷)
+        handoff:
+          mode: custom
+          message: الان وصلتون می‌کنم به بندی.
+      rezaei:
+        type: extension
+        target: '18'
+        dialplan_context: ava-to-issabel
+        description: رضایی (داخلی ۱۸)
+        handoff:
+          mode: custom
+          message: الان وصلتون می‌کنم به رضایی.
+      shahnazari:
+        type: extension
+        target: '19'
+        dialplan_context: ava-to-issabel
+        description: شاه‌نظری (داخلی ۱۹)
+        handoff:
+          mode: custom
+          message: الان وصلتون می‌کنم به شاه‌نظری.
+      aliyari:
+        type: extension
+        target: '20'
+        dialplan_context: ava-to-issabel
+        description: علی‌یاری (داخلی ۲۰)
+        handoff:
+          mode: custom
+          message: الان وصلتون می‌کنم به علی‌یاری.
       sales_agent:
         description: Sales agent
         dialplan_context: from-internal
@@ -971,7 +1059,7 @@ tools:
       support_agent: null
       support_queue: null
       support_team: null
-    enabled: false
+    enabled: true
   google_calendar:
     enabled: false
 mcp:

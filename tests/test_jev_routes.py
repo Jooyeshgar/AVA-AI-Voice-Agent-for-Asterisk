@@ -2,7 +2,7 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from src.pipelines.jev_routes import ASK, FAQS, SUPPLIERS, ask_candidate, followup_reply, result_answer, search_candidate
+from src.pipelines.jev_routes import ASK, FAQS, SUPPLIERS, ask_candidate, can_acknowledge_slow_question, followup_reply, result_answer, search_candidate
 from src.config import AppConfig, OpenAIProviderConfig
 from src.pipelines.openai import OpenAILLMAdapter
 
@@ -828,3 +828,48 @@ def test_oscilloscope_lookup_ignores_small_talk_and_verifies_bilingual_listing_t
     text, sellers = result_answer(SUPPLIERS, query, result, direct_sellers=True)
     assert sellers == ("فروشنده ابزار",)
     assert text == "فروشنده ابزار این محصول رو آگهی کرده."
+
+
+@pytest.mark.parametrize(("phrase", "expected"), [
+    ("سلام، می‌تونید من رو با آقای مظلوم وصل کنید؟", "mazloom"),
+    ("میشه وصل کنید آقای علیاری؟", "aliyari"),
+    ("به خانم رضایی ما رو وصل کن", "rezaei"),
+    ("وصلم کن به واحد فروش لطفاً", "sales"),
+    ("به امور فروش وصلم کنید", "sales"),
+    ("شمارهٔ واحد فروش چنده؟", None),
+    ("منو به فروش وصل نکن", None),
+    ("منو وصل کن به فروش یا پشتیبانی", None),
+    ("بله، وصل کنید", None),
+    ("آقای مظلوم هست؟", None),
+    ("منو وصل کن به فروش، اگه نه به پشتیبانی", None),
+    ("منو وصل کنید به مقصد غیرمجاز", None),
+    ("من رو وصل کنید به صف نیازمند رضایت", None),
+    ("منو وصل کنید به دفتر", None),
+])
+def test_explicit_transfer_only_matches_unique_authorized_destinations(phrase, expected):
+    from src.pipelines.jev_routes import transfer_candidate
+
+    aliases = {
+        "mazloom": ["مظلوم"], "aliyari": ["علیاری"], "rezaei": ["رضایی"],
+        "sales": ["فروش", "واحد فروش", "امور فروش"], "support": ["پشتیبانی"],
+        "hidden": ["مقصد غیرمجاز"], "survey": ["صف نیازمند رضایت"],
+        "desk1": ["دفتر"], "desk2": ["دفتر"],
+    }
+    destinations = {key: {} for key in aliases if key != "hidden"}
+    destinations["survey"]["require_opt_in"] = True
+    assert transfer_candidate(phrase, aliases, destinations) == expected
+
+
+@pytest.mark.parametrize(("transcript", "expected"), [
+    ("اوکی داخلی‌شون شماره‌شون چنده؟ می‌تونی به من بگی؟", True),
+    ("شماره همکارتون چنده", True),
+    ("میتونید آدرس رو بگید؟", True),
+    ("سلام چطوری؟", False),
+    ("نه مرسی", False),
+    ("خیلی خوب مرسی خدافظ", False),
+    ("  بدرود  ", False),
+    ("میشه وصلم کنید به آقای مظلوم؟", False),
+    ("میشه سفارش ثبت کنید؟", False),
+])
+def test_generic_waiting_cue_is_reserved_for_questions(transcript, expected):
+    assert can_acknowledge_slow_question(transcript) is expected

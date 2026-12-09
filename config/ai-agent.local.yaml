@@ -173,7 +173,7 @@ pipelines:
     options:
       stt:
         api_key: not-needed
-        stt_base_url: http://127.0.0.1:8880/gemini-stt/v1/audio/transcriptions?input_profile=quiet_telephone&end_sil_sec=1.10&turn_detection=smart
+        stt_base_url: http://127.0.0.1:8880/gemini-stt/v1/audio/transcriptions?input_profile=quiet_telephone&end_sil_sec=0.96&turn_detection=smart
         telephone_live_turns: true
         streaming: false
         chunk_ms: 80
@@ -187,19 +187,97 @@ pipelines:
           farewell: true
           direct_sellers: true
           catalog_aliases: true
-          search_ack:
-            delay_ms: 40
-            pending_wavs:
-              - /app/config/jev-search-cues/one-moment.wav
+          transfer_aliases:
+            customer_services:
+            - خدمات مشتریان
+            - امور مشتریان
+            sales:
+            - فروش
+            - واحد فروش
+            - امور فروش
+            - بخش فروش
+            support:
+            - پشتیبانی
+            - واحد پشتیبانی
+            - پشتیبانی فنی
+            finance:
+            - مالی
+            - واحد مالی
+            - حسابداری
+            - امور مالی
+            aminzadeh:
+            - امین‌زاده
+            - امینزاده
+            mazloom:
+            - مظلوم
+            raddanipour:
+            - ردانی‌پور
+            - رادانی‌پور
+            - ردانیپور
+            - رادانیپور
+            bandi:
+            - بندی
+            - باندی
+            rezaei:
+            - رضایی
+            shahnazari:
+            - شاه‌نظری
+            - شاهنظری
+            aliyari:
+            - علی‌یاری
+            - علیاری
+          transfer_wavs:
+            الان وصلتون می‌کنم به خدمات مشتریان.: /app/data/ambient/jev-transfer-announcements/customer_services.wav
+            الان وصلتون می‌کنم به واحد فروش.: /app/data/ambient/jev-transfer-announcements/sales.wav
+            الان وصلتون می‌کنم به واحد پشتیبانی.: /app/data/ambient/jev-transfer-announcements/support.wav
+            الان وصلتون می‌کنم به بخش مالی.: /app/data/ambient/jev-transfer-announcements/finance.wav
+            الان وصلتون می‌کنم به امین‌زاده.: /app/data/ambient/jev-transfer-announcements/aminzadeh.wav
+            الان وصلتون می‌کنم به مظلوم.: /app/data/ambient/jev-transfer-announcements/mazloom.wav
+            الان وصلتون می‌کنم به ردانی‌پور.: /app/data/ambient/jev-transfer-announcements/raddanipour.wav
+            الان وصلتون می‌کنم به بندی.: /app/data/ambient/jev-transfer-announcements/bandi.wav
+            الان وصلتون می‌کنم به رضایی.: /app/data/ambient/jev-transfer-announcements/rezaei.wav
+            الان وصلتون می‌کنم به شاه‌نظری.: /app/data/ambient/jev-transfer-announcements/shahnazari.wav
+            الان وصلتون می‌کنم به علی‌یاری.: /app/data/ambient/jev-transfer-announcements/aliyari.wav
+          buy_offer_ack:
+            delay_ms: 160
             wavs:
-              - /app/config/jev-search-cues/take-a-look.wav
-              - /app/config/jev-search-cues/checking.wav
-              - /app/config/jev-search-cues/ill-look.wav
-              - /app/config/jev-search-cues/lets-see.wav
-              - /app/config/jev-search-cues/one-moment.wav
-              - /app/config/jev-search-cues/quick-look.wav
+              - /app/data/ambient/jev-short-cues/one-moment.wav
+              - /app/data/ambient/receptionist-gemini/early-wait-moment.wav
+              - /app/data/ambient/receptionist-gemini/early-wait-please.wav
+          slow_question_ack:
+            delay_ms: 320
+            pending_final: true
+            wavs:
+              - /app/data/ambient/jev-short-cues/one-moment.wav
+              - /app/data/ambient/jev-short-cues/quick-look.wav
+          search_ack:
+            delay_ms: 120
+            pending_wavs:
+              - /app/data/ambient/jev-short-cues/one-moment.wav
+            wavs:
+              - /app/data/ambient/jev-short-cues/take-a-look.wav
+              - /app/data/ambient/jev-short-cues/checking.wav
+              - /app/data/ambient/jev-short-cues/one-moment.wav
+              - /app/data/ambient/jev-short-cues/quick-look.wav
           quick_wavs:
+            تماس‌تون از داخلی ۱۱ اومده که به نام خط هوش مصنوعی ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-11.wav
+            تماس‌تون از داخلی ۱۲ اومده که به نام امین‌زاده ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-12.wav
+            تماس‌تون از داخلی ۱۳ اومده که به نام خط هوش مصنوعی ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-13.wav
+            تماس‌تون از داخلی ۱۴ اومده که به نام مظلوم ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-14.wav
+            تماس‌تون از داخلی ۱۶ اومده که به نام ردانی‌پور ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-16.wav
+            تماس‌تون از داخلی ۱۷ اومده که به نام بندی ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-17.wav
+            تماس‌تون از داخلی ۱۸ اومده که به نام رضایی ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-18.wav
+            تماس‌تون از داخلی ۱۹ اومده که به نام شاه‌نظری ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-19.wav
+            تماس‌تون از داخلی ۲۰ اومده که به نام علی‌یاری ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-20.wav
+            تماس‌تون از داخلی ۲۳ اومده که به نام فکس ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-23.wav
+            تماس‌تون از داخلی ۱۰۰ اومده که به نام فکس ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-100.wav
             "توی نتایج جست‌وجو فروشنده‌ای پیدا نکردم. اگه اسم دیگه‌ای برای محصول هست، بفرمایید.": /app/data/ambient/jooyeshgar-faq/sellers-not-found.wav
+            "توی نتایج جست‌وجو فروشنده‌ای پیدا نکردم. می‌خواید درخواست خرید ثبت کنیم؟": /app/data/ambient/jooyeshgar-buy-offer/suggest.wav
+            "برای ثبت درخواست خرید، اسم و فامیلتون چیه؟": /app/data/ambient/jooyeshgar-buy-offer/ask-name.wav
+            "می‌خواید استان یا توضیحی مثل مدل و تعداد هم به درخواست اضافه کنید؟": /app/data/ambient/jooyeshgar-buy-offer/ask-optional-both.wav
+            "می‌خواید استانتون رو هم به درخواست اضافه کنید؟": /app/data/ambient/jooyeshgar-buy-offer/ask-optional-province.wav
+            "می‌خواید توضیحی مثل مدل یا تعداد هم به درخواست اضافه کنید؟": /app/data/ambient/jooyeshgar-buy-offer/ask-optional-details.wav
+            "باشه، درخواست خرید ثبت نمی‌کنم.": /app/data/ambient/jooyeshgar-buy-offer/cancelled.wav
           replies:
             company_name:
               text: اسم مجموعه‌مون جویشگره.
@@ -220,6 +298,7 @@ pipelines:
         tts_base_url: http://127.0.0.1:8880/openrouter/v1/audio/speech
         tts_model: google/gemini-3.8-flash-lite-tts
         voice: Kore
+        timeout_sec: 18
         response_format: pcm
         source_format:
           encoding: linear16
@@ -342,16 +421,14 @@ pipelines:
           direct_sellers: true
           catalog_aliases: true
           search_ack:
-            delay_ms: 40
+            delay_ms: 120
             pending_wavs:
-              - /app/config/jev-search-cues/one-moment.wav
+              - /app/data/ambient/jev-short-cues/one-moment.wav
             wavs:
-              - /app/config/jev-search-cues/take-a-look.wav
-              - /app/config/jev-search-cues/checking.wav
-              - /app/config/jev-search-cues/ill-look.wav
-              - /app/config/jev-search-cues/lets-see.wav
-              - /app/config/jev-search-cues/one-moment.wav
-              - /app/config/jev-search-cues/quick-look.wav
+              - /app/data/ambient/jev-short-cues/take-a-look.wav
+              - /app/data/ambient/jev-short-cues/checking.wav
+              - /app/data/ambient/jev-short-cues/one-moment.wav
+              - /app/data/ambient/jev-short-cues/quick-look.wav
           quick_wavs:
             "توی نتایج جست‌وجو فروشنده‌ای پیدا نکردم. اگه اسم دیگه‌ای برای محصول هست، بفرمایید.": /app/data/ambient/jooyeshgar-faq/sellers-not-found.wav
           replies:
@@ -389,10 +466,23 @@ no_input:
   final_message: متأسفانه صدایی از شما دریافت نشد؛ هر زمان نیاز به راهنمایی داشتید دوباره تماس بگیرید. خدانگهدار.
 barge_in:
   pipeline_talk_detect_enabled: false
-  pipeline_energy_threshold: 1200
-  pipeline_live_energy_threshold: 650
-  post_tts_end_protection_ms: 350
-  greeting_protection_ms: 1000
+  pipeline_energy_threshold: 1400
+  pipeline_live_energy_threshold: 1200
+  pipeline_live_finish_sentence_on_barge: false
+  pipeline_live_jev_overlap_enabled: false
+  pipeline_live_dual_duck_enabled: false
+  pipeline_adaptive_noise_floor_enabled: true
+  pipeline_adaptive_noise_floor_multiplier: 2.8
+  pipeline_adaptive_noise_floor_max_threshold: 2500
+  pipeline_live_barge_soft_min_ms: 720
+  pipeline_live_barge_sustained_ms: 1000
+  pipeline_live_barge_assertive_rms: 1800
+  pipeline_live_barge_assertive_peak_rms: 2800
+  post_tts_end_protection_ms: 500
+  greeting_protection_ms: 2200
+streaming:
+  greeting_media_ready_delay_ms: 60
+  greeting_media_ready_timeout_ms: 1500
 in_call_tools:
   jooyeshgar_ask:
     kind: in_call_http_lookup
@@ -441,6 +531,23 @@ mcp:
         expose_as: mcp_jooyeshgar_search_suppliers
       - name: search-faqs
         expose_as: mcp_jooyeshgar_search_faqs
+      - name: get-caller
+        expose_as: mcp_jooyeshgar_get_caller
+        timeout_ms: 4000
+        internal_extensions:
+          "11": {caller_name: AI, label: خط هوش مصنوعی}
+          "12": {caller_name: AminZadeh, label: امین‌زاده, greeting_name: امین‌زاده}
+          "13": {caller_name: AI, label: خط هوش مصنوعی}
+          "14": {caller_name: Mazloom, label: مظلوم, greeting_name: مظلوم}
+          "16": {caller_name: RaddaniPour, label: ردانی‌پور, greeting_name: ردانی‌پور}
+          "17": {caller_name: Bandi, label: بندی, greeting_name: بندی}
+          "18": {caller_name: Rezaei, label: رضایی, greeting_name: رضایی}
+          "19": {caller_name: Shahnazari, label: شاه‌نظری, greeting_name: شاه‌نظری}
+          "20": {caller_name: Aliyari, label: علی‌یاری, greeting_name: علی‌یاری}
+          "23": {caller_name: fax, label: فکس}
+          "100": {caller_name: Fax, label: فکس}
+      - name: create-buy-offer
+        expose_as: mcp_jooyeshgar_create_buy_offer
 tools:
   hangup_call:
     farewell_message: ممنون از تماستون، روز خوبی داشته باشید.

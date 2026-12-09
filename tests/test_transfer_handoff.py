@@ -2,7 +2,7 @@
 import asyncio
 import copy
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -445,12 +445,12 @@ async def test_disabled_feature_retains_702_gate_before_first_commit_await(monke
     await task
 
 
-@pytest.mark.parametrize("shape", ["stream", "blob", "failure", "timeout"])
+@pytest.mark.parametrize("shape", ["stream", "blob", "failure", "timeout", "recorded", "missing_recording"])
 async def test_pipeline_announcement_uses_shared_coordinator_and_exact_sentence(monkeypatch, shape):
     engine = _build_engine()
     session = await _armed_session(engine, "pipeline-handoff")
     action = session.pending_deferred_transfer
-    action["handoff"] = {**CFG, "finish_timeout_sec": 0.02}
+    action["handoff"] = {**CFG, "finish_timeout_sec": 0.02 if shape == "timeout" else 1.0}
     seen = []
     async def synth(call_id, text, options):
         seen.append(text)
@@ -461,14 +461,23 @@ async def test_pipeline_announcement_uses_shared_coordinator_and_exact_sentence(
         for chunk in ([b"ab", b"cd"] if shape == "stream" else [b"abcd"]):
             yield chunk
     pipeline = SimpleNamespace(tts_adapter=SimpleNamespace(synthesize=synth), tts_options={})
+    if shape in {"recorded", "missing_recording"}:
+        pipeline.llm_options = {"jev_fast_faq": {"transfer_wavs": {MESSAGE: "/local/transfer.wav"}}}
+        monkeypatch.setattr(engine, "_load_local_audio_frames", Mock(
+            return_value=[b"ab", b"cd"] if shape == "recorded" else [],
+        ))
     monkeypatch.setattr(engine, "_pipeline_audio_for_file_playback", lambda options, audio: audio)
     monkeypatch.setattr(engine.playback_manager, "play_audio", AsyncMock(return_value="pid"))
     monkeypatch.setattr(engine.playback_manager, "wait_for_playback_end", AsyncMock(return_value=True))
     result = await engine._speak_pipeline_transfer_announcement(session.call_id, pipeline, MESSAGE, action)
-    assert seen == [MESSAGE]
+    assert seen == ([] if shape == "recorded" else [MESSAGE])
+    if shape in {"recorded", "missing_recording"}:
+        engine._load_local_audio_frames.assert_called_once_with("/local/transfer.wav", "mulaw", 8000)
+        engine.playback_manager.play_audio.assert_awaited_once_with(session.call_id, b"abcd", "pipeline-transfer")
+        engine.playback_manager.wait_for_playback_end.assert_awaited_once()
     state = engine._transfer_handoffs[session.call_id]
     assert state.sealed and state.action_id == action["id"]
-    assert result is (shape in {"stream", "blob"})
+    assert result is (shape in {"stream", "blob", "recorded", "missing_recording"})
     assert await engine._await_transfer_handoff(session.call_id, action["id"])
 
 

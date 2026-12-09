@@ -477,6 +477,10 @@ def test_spoken_command_pending_reply_prompts_and_faster_recovery():
         assert spoken_command(prompt, has_pending_reply=True) == "resume"
 
     assert spoken_command("چی شد؟ چرا قطع شدی؟", has_pending_reply=True) is None
+    for prompt in ("هستی؟", "یک دو سه هستی", "الو هنوز هستید؟", "صدامو دارین؟", "صدای من رو می‌شنوید؟"):
+        assert spoken_command(prompt) == "presence"
+        assert spoken_command(prompt, has_pending_reply=True) == "presence"
+    assert spoken_command("اسیلوسکوپ دارین؟") is None
     assert recovery_due(12.5, last_voice=10.0, last_barge=9.0, stt_started=None, has_pending_reply=False) is False
     assert recovery_due(12.5, last_voice=10.0, last_barge=9.0, stt_started=None, has_pending_reply=True) is True
     assert recovery_due(12.5, last_voice=10.0, last_barge=9.0, stt_started=10.2, has_pending_reply=True) is False
@@ -569,6 +573,24 @@ def test_echo_leakage_guard_rejects_delayed_tts_and_allows_human_speech():
     t_in = np.arange(160) / 8000.0
     human = (3200.0 * np.sin(2 * np.pi * 430.0 * t_in + 0.7)).astype(np.int16).tobytes()
     assert guard.is_self_echo(human) is False
+
+
+def test_echo_guard_uses_the_matching_wire_segment_at_short_and_long_delays():
+    import numpy as np
+    from src.pipelines.live_turn import EchoLeakageGuard
+
+    rng = np.random.default_rng(16)
+    segment = rng.integers(-4500, 4500, size=160, dtype=np.int16)
+    echo = (segment.astype(np.float64) * 0.8 + 350).astype(np.int16)
+    for lag in (5, 2163):
+        guard = EchoLeakageGuard()
+        reference = np.concatenate((np.zeros(520, dtype=np.int16), segment, np.zeros(lag, dtype=np.int16)))
+        guard.record_outbound(reference.tobytes())
+        assert guard.is_self_echo(echo.tobytes())
+        louder_caller = (segment.astype(np.float64) * 1.7).astype(np.int16)
+        assert not guard.is_self_echo(louder_caller.tobytes())
+        double_talk = segment + rng.integers(-8500, 8500, size=160, dtype=np.int16)
+        assert not guard.is_self_echo(double_talk.tobytes())
 
 
 def test_caller_voice_profile_pvad_same_vs_third_party():
@@ -702,3 +724,29 @@ async def test_openai_llm_adapter_jev_overlap_and_speculative_prefetch():
     assert task is not None
     assert (await task) == "اسم مجموعه‌مون جویشگره."
     assert len(calls) == 1
+
+
+def test_phone_codec_echo_with_background_noise_preserves_caller_speech():
+    import audioop
+    import numpy as np
+    from src.pipelines.live_turn import EchoLeakageGuard
+
+    rng = np.random.default_rng(814)
+    timeline = np.arange(2860) / 8000
+    outbound = (
+        1750 * np.sin(2 * np.pi * 185 * timeline)
+        + 900 * np.sin(2 * np.pi * 740 * timeline)
+        + rng.normal(0, 1300, len(timeline))
+    ).astype("<i2")
+    frame = outbound[-2163:-2003].astype(np.float32)
+    noisy_echo = (frame * 0.6 + rng.normal(0, 220, len(frame))).astype("<i2")
+    near_end = rng.normal(0, 2200, len(frame))
+    mixed = (noisy_echo + near_end).astype("<i2")
+
+    def telephone(audio):
+        return audioop.ulaw2lin(audioop.lin2ulaw(audio.tobytes(), 2), 2)
+
+    guard = EchoLeakageGuard()
+    guard.record_outbound(outbound.tobytes())
+    assert guard.is_self_echo(telephone(noisy_echo))
+    assert not guard.is_self_echo(telephone(mixed))

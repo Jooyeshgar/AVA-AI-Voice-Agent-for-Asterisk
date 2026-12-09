@@ -185,3 +185,15 @@ def test_short_polite_closing_detection_rejects_long_mid_call_phrases():
     assert not text_is_short_polite_closing("No thank you, but please tell me about pricing")
     assert not text_is_short_polite_closing("No, thank you")
     assert not text_is_short_polite_closing("No thanks")
+
+
+@pytest.mark.parametrize(("text", "markers", "expected"), [
+    ("باشه فعلا خدا نگه دار", ["خدانگهدار"], True),
+    ("باشه، فعلاً خدا‌ نگه‌دار!", ["خدا نگهدار"], True),
+    ("باشه فعلا خدا نگه دار", ["خداحافظ نهایی"], False),
+    ("باشه خدا نگه دار", ["فعلا خدانگهدار"], False),
+    ("باشه فعلاً خدا نگه دار؟", ["خدانگهدار"], False),
+    ("چطور خدا نگه دار رو بنویسم", ["خدانگهدار"], False),
+])
+def test_persian_farewell_alias_requires_a_standalone_phrase_and_configured_marker(text, markers, expected):
+    assert text_contains_end_call_intent(text, markers) is expected

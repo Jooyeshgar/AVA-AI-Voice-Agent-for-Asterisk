@@ -684,3 +684,58 @@ async def test_openai_stt_logs_empty_at_debug_and_text_at_info(monkeypatch):
     adapter._session = _FakeSession(json.dumps({"text": "سلام"}).encode("utf-8"))
     assert await adapter.transcribe("c1", b"\x00\x10" * 160, 16000, {}) == "سلام"
     assert any(c.args and c.args[0] == "OpenAI STT transcript received" for c in log.info.call_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_sent", [False, True])
+async def test_openai_tts_fallback_never_repeats_a_partially_played_reply(monkeypatch, already_sent):
+    config = _build_app_config()
+    adapter = OpenAITTSAdapter("openai_tts", config, OpenAIProviderConfig(**config.providers["openai"]), {})
+    calls = []
+
+    async def synthesize_once(call_id, text, options):
+        calls.append(options["tts_base_url"])
+        if options["tts_base_url"] == "local":
+            if already_sent:
+                yield b"some audio"
+            raise RuntimeError("local voice unavailable")
+        yield b"fallback audio"
+
+    monkeypatch.setattr(adapter, "_synthesize_once", synthesize_once)
+    options = {"tts_base_url": "local", "fallback": {"tts_base_url": "cloud"}}
+    chunks = []
+    if already_sent:
+        with pytest.raises(RuntimeError, match="local voice unavailable"):
+            async for chunk in adapter.synthesize("call", "سلام", options):
+                chunks.append(chunk)
+        assert chunks == [b"some audio"]
+        assert calls == ["local"]
+    else:
+        assert [chunk async for chunk in adapter.synthesize("call", "سلام", options)] == [b"fallback audio"]
+        assert calls == ["local", "cloud"]
+
+
+@pytest.mark.asyncio
+async def test_openai_tts_compose_options_and_fallback_support_model_and_tts_model(monkeypatch):
+    config = _build_app_config()
+    provider = OpenAIProviderConfig(**config.providers["openai"])
+    adapter = OpenAITTSAdapter("openai_tts", config, provider, {"tts_model": "tts-1"})
+    assert adapter._compose_options({})["tts_model"] == "tts-1"
+
+    seen_models = []
+
+    async def synthesize_once(call_id, text, options):
+        merged = adapter._compose_options(options)
+        seen_models.append((merged["tts_base_url"], merged["tts_model"]))
+        if merged["tts_base_url"] == "local":
+            raise RuntimeError("local down")
+        yield b"ok"
+
+    monkeypatch.setattr(adapter, "_synthesize_once", synthesize_once)
+    options = {
+        "tts_base_url": "local",
+        "tts_model": "tts-1",
+        "fallback": {"tts_base_url": "cloud", "model": "google/gemini-3.8-flash-lite-tts"},
+    }
+    assert [c async for c in adapter.synthesize("call", "سلام", options)] == [b"ok"]
+    assert seen_models == [("local", "tts-1"), ("cloud", "google/gemini-3.8-flash-lite-tts")]

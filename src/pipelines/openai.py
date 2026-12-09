@@ -384,7 +384,7 @@ class OpenAISTTAdapter(STTComponent):
             call_id=call_id,
             request_id=request_id,
             latency_ms=round(latency_ms, 2),
-            transcript_preview=(transcript or "")[:80],
+            transcript_chars=len(transcript or ""),
         )
         return transcript or ""
 
@@ -1519,6 +1519,37 @@ class OpenAITTSAdapter(TTSComponent):
         options: Dict[str, Any],
     ) -> AsyncIterator[bytes]:
         if not text:
+            return
+        options = options or {}
+        fallback = options.get("fallback")
+        sent_audio = False
+        try:
+            async with aclosing(self._synthesize_once(call_id, text, options)) as audio:
+                async for chunk in audio:
+                    if chunk:
+                        sent_audio = True
+                        yield chunk
+        except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
+            if sent_audio or not isinstance(fallback, dict) or not fallback.get("tts_base_url"):
+                raise
+            logger.info("Using TTS fallback before first audio", call_id=call_id, error_type=type(exc).__name__)
+        if not sent_audio and isinstance(fallback, dict) and fallback.get("tts_base_url"):
+            fb_options = {**options, **fallback}
+            if "model" in fallback and "tts_model" not in fallback:
+                fb_options.pop("tts_model", None)
+            elif "tts_model" in fallback and "model" not in fallback:
+                fb_options.pop("model", None)
+            async with aclosing(self._synthesize_once(call_id, text, fb_options)) as audio:
+                async for chunk in audio:
+                    yield chunk
+
+    async def _synthesize_once(
+        self,
+        call_id: str,
+        text: str,
+        options: Dict[str, Any],
+    ) -> AsyncIterator[bytes]:
+        if not text:
             return  # Exit early - yields nothing (async generator)
             yield  # Unreachable but makes this an async generator
         await self._ensure_session()
@@ -1846,7 +1877,13 @@ class OpenAITTSAdapter(TTSComponent):
             ),
             "tts_model": runtime_options.get(
                 "model",
-                self._pipeline_defaults.get("model", self._provider_defaults.tts_model),
+                runtime_options.get(
+                    "tts_model",
+                    self._pipeline_defaults.get(
+                        "model",
+                        self._pipeline_defaults.get("tts_model", self._provider_defaults.tts_model),
+                    ),
+                ),
             ),
             "voice": runtime_options.get("voice", self._pipeline_defaults.get("voice", self._provider_defaults.voice)),
             "chunk_size_ms": runtime_options.get("chunk_size_ms", self._pipeline_defaults.get("chunk_size_ms", self._provider_defaults.chunk_size_ms)),

@@ -485,6 +485,7 @@ class MCPClientManager:
             behavior = MCPToolBehavior(
                 speech_field=tool_cfg.speech_field,
                 speech_template=tool_cfg.speech_template,
+                internal_extensions=tool_cfg.internal_extensions,
                 timeout_ms=tool_cfg.timeout_ms or server_cfg.defaults.timeout_ms,
                 slow_response_threshold_ms=tool_cfg.slow_response_threshold_ms if tool_cfg.slow_response_threshold_ms is not None else server_cfg.defaults.slow_response_threshold_ms,
                 slow_response_message=tool_cfg.slow_response_message or server_cfg.defaults.slow_response_message,
@@ -501,7 +502,15 @@ class MCPClientManager:
         if isinstance(input_schema, dict) and input_schema.get("type") is None:
             input_schema = {"type": "object", **input_schema}
 
-        tool = MCPTool(
+        tool_type = MCPTool
+        if server_id == "jooyeshgar":
+            from src.tools.jooyeshgar_mcp import JooyeshgarBuyOffer, JooyeshgarCallerLookup
+
+            tool_type = {
+                "get-caller": JooyeshgarCallerLookup,
+                "create-buy-offer": JooyeshgarBuyOffer,
+            }.get(discovered.name, MCPTool)
+        tool = tool_type(
             exposed_name=exposed,
             server_id=server_id,
             mcp_tool_name=discovered.name,

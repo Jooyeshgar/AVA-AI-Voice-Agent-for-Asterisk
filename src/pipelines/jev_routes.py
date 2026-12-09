@@ -69,6 +69,36 @@ def normalize(text: str) -> str:
     return " ".join(re.sub(r"[^\w\s]", " ", text).split())
 
 
+_TRANSFER_LEAD = r"(?:(?:سلام|درود|خب|خیلی خب|ببخشید|لطفا|لطفاً|میشه|می شه|می تونید|میتونید|امکانش هست) )*"
+_TRANSFER_OBJECT = r"(?:(?:منو|من رو|من را|ما رو|ما را|تماسمو|تماس رو|تماس را) )?"
+_TRANSFER_VERB = r"(?:وصلم|وصلمون|وصل) (?:کن|کنید|کنین|بکنید|بکنین)"
+_TRANSFER_TITLE = r"(?:(?:آقای|اقای|آقا|اقا|خانم|جناب) )?"
+_TRANSFER_REQUESTS = tuple(re.compile(pattern) for pattern in (
+    rf"{_TRANSFER_LEAD}{_TRANSFER_OBJECT}{_TRANSFER_VERB} (?:به |با )?{_TRANSFER_TITLE}(?P<destination>.+?)(?: لطفا)?",
+    rf"{_TRANSFER_LEAD}{_TRANSFER_OBJECT}(?:به|با) {_TRANSFER_TITLE}(?P<destination>.+?) {_TRANSFER_OBJECT}{_TRANSFER_VERB}(?: لطفا)?",
+))
+
+
+def transfer_candidate(transcript: str, aliases: dict, destinations: dict) -> str | None:
+    """Match an explicit transfer to exactly one authorized destination."""
+    if not transcript or len(transcript) > 140 or "\n" in transcript or _UNSAFE.search(transcript):
+        return None
+    text = normalize(transcript)
+    choices = set()
+    for request in _TRANSFER_REQUESTS:
+        match = request.fullmatch(text)
+        if not match:
+            continue
+        target = match["destination"]
+        for key, names in aliases.items():
+            entry = destinations.get(key)
+            if not isinstance(entry, dict) or entry.get("require_opt_in") or entry.get("require_caller_opt_in"):
+                continue
+            if isinstance(names, list) and any(isinstance(name, str) and normalize(name) == target for name in names):
+                choices.add(key)
+    return choices.pop() if len(choices) == 1 else None
+
+
 def search_candidate(
     transcript: str, *, catalog_aliases: bool = False,
 ) -> tuple[str, str] | None:
@@ -126,6 +156,20 @@ def search_candidate(
         return SUPPLIERS, product
     return None
 
+
+
+def can_acknowledge_slow_question(transcript: str) -> bool:
+    """Reserve generic waiting audio for substantive questions."""
+    text = normalize(transcript)
+    if len(text.split()) < 2 or re.search(
+        r"\b(?:وصل|وصلم|وصلمون|منتقل|انتقال|خداحافظ|خدافظ|خدانگهدار|بدرود|ثبت)\b", text,
+    ):
+        return False
+    if re.fullmatch(r"(?:(?:سلام|خب|ببخشید) )?(?:چطوری(?:د|ن)?|خوبی(?:د|ن)?|هستی(?:د|ن)?|الو)", text):
+        return False
+    return transcript.rstrip().endswith(("؟", "?")) or bool(re.search(
+        r"\b(?:چی|چیه|چنده|چند|کدوم|کدام|چطور|چجوری|چگونه|کجا|کیه|می تونی(?:د|ن)?)\b", text,
+    ))
 
 
 def can_acknowledge_search(transcript: str, tools: set[str], *, catalog_aliases: bool) -> bool:

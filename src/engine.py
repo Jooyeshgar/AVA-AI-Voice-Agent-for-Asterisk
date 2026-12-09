@@ -135,6 +135,7 @@ from .pipelines.live_turn import (
 )
 from src.tools.telephony.hangup_policy import (
     DEFAULT_HANGUP_MARKERS,
+    explicit_persian_farewell,
     resolve_effective_hangup_policy,
     resolve_hangup_policy,
     text_contains_end_call_intent,
@@ -142,6 +143,12 @@ from src.tools.telephony.hangup_policy import (
     normalize_marker_list,
 )
 from src.tools.runtime_config import ToolConfigPolicyError
+from src.tools.jooyeshgar_mcp import (
+    BUY_OFFER, BUY_OFFER_SUGGESTION, CALLER_KNOWN, CALLER_LOOKUP, FIRST_NAME, INTERNAL_EXTENSION,
+    JooyeshgarBuyOffer, JooyeshgarCallerLookup, caller_detail_correction, caller_identity_reply,
+    caller_lookup_guidance, direct_buy_request_title, is_caller_identity_question,
+    registered_caller_name,
+)
 from src.tools.execution_history import (
     normalize_tool_terminal_status,
     record_in_call_tool_result,
@@ -6970,6 +6977,7 @@ class Engine:
                 caller_channel_id=caller_channel_id,
                 caller_name=caller_info.get('name'),
                 caller_number=caller_info.get('number'),
+                caller_channel_name=channel.get('name'),
                 bridge_id=bridge_id,
                 provider_name=self.config.default_provider,
                 provider_kind=self._get_provider_kind(self.config.default_provider) or self.config.default_provider,
@@ -17200,7 +17208,7 @@ class Engine:
                                     "Dropping hangup_call tool call from local LLM (no end-of-call intent detected)",
                                     call_id=call_id,
                                     guardrail_mode=policy_mode,
-                                    transcript_preview=user_text[:160],
+                                    transcript_chars=len(user_text),
                                 )
 
                 # Execute each tool call
@@ -18261,6 +18269,45 @@ class Engine:
             if not pipeline:
                 logger.debug("Pipeline runner: no pipeline resolved", call_id=call_id)
                 return
+            from src.tools.base import ToolPhase
+
+            context = self.transport_orchestrator.get_context_config(
+                session.context_name, getattr(session, "routing_method", None),
+            ) if session.context_name else None
+            wait_ux = getattr(context, "tool_wait_ux", None)
+            clip = wait_ux.get("greeting_clip") if isinstance(wait_ux, dict) else None
+            registry = self._tool_registry_for_session(session)
+            pre_call_tools = list(getattr(context, "pre_call_tools", None) or [])
+            caller_lookup_tool = None
+            if context is not None and not session.is_outbound:
+                caller_lookup_tool = next(
+                    (
+                        tool for tool in registry.get_tools_for_context(
+                            phase=ToolPhase.PRE_CALL,
+                            context_tool_names=pre_call_tools,
+                            disabled_global_tools=list(getattr(context, "disable_global_pre_call_tools", None) or []),
+                        )
+                        if isinstance(tool, JooyeshgarCallerLookup) and tool.definition.name == CALLER_LOOKUP
+                    ),
+                    None,
+                )
+            caller_lookup_task = None
+            parallel_lookup = (
+                isinstance(clip, dict)
+                and clip.get("parallel_caller_lookup") is True
+                and clip.get("text") == (getattr(context, "greeting", None) or "").strip()
+                and isinstance(clip.get("wav"), str) and bool(clip["wav"])
+                and pre_call_tools == [CALLER_LOOKUP]
+                and not registry.get_global_tools(ToolPhase.PRE_CALL)
+            )
+            if parallel_lookup:
+                caller_lookup_task = self._fire_and_forget_for_call(
+                    call_id, self._execute_pre_call_tools(call_id, session), name="pipeline-caller-lookup",
+                )
+            else:
+                await self._execute_pre_call_tools(call_id, session)
+            if not self._pipeline_output_allowed(call_id, session, stage="pre-call-enrichment"):
+                return
             # Pipeline adapters are per-call instances. Bind schema generation to
             # the same immutable registry used for execution so a global reload
             # cannot change tools advertised by an already-active call.
@@ -18559,6 +18606,11 @@ class Engine:
                         greeting, session
                     )
 
+            caller_first_name = session.pre_call_results.get(FIRST_NAME)
+            caller_name_addressed = bool(greeting and caller_first_name and not parallel_lookup)
+            if caller_name_addressed:
+                greeting = f"سلام {caller_first_name}. {greeting}"
+
             wait_audio = getattr(context_config, "tool_wait_ux", None)
             early_ack = wait_audio.get("early_ack") if isinstance(wait_audio, dict) and wait_audio.get("filler_enabled") else None
             early_ack = early_ack if isinstance(early_ack, dict) else {}
@@ -18830,6 +18882,8 @@ class Engine:
             pending_wavs = tuple(dict.fromkeys(
                 path for path in pending_wavs if isinstance(path, str) and path
             )) if isinstance(pending_wavs, list) else ()
+            slow_ack = jev_options.get("slow_question_ack") if isinstance(jev_options, dict) else None
+            cue_for_slow_final = isinstance(slow_ack, dict) and slow_ack.get("pending_final") is True
             listen_cue = (
                 live_turns and not use_streaming and pending_wavs
                 and isinstance(wait_audio, dict) and wait_audio.get("filler_enabled") is True
@@ -18966,7 +19020,23 @@ class Engine:
                             if pending_since is None:
                                 pending_since = now
                             if partial:
-                                pending_search = matches_search_cue(partial) and not is_closing_for_cue(partial)
+                                from .pipelines.jev_routes import can_acknowledge_slow_question
+
+                                pending_search = not is_closing_for_cue(partial) and (
+                                    matches_search_cue(partial)
+                                    or (
+                                        cue_for_slow_final
+                                        and (
+                                            can_acknowledge_slow_question(partial)
+                                            or (
+                                                BUY_OFFER in (llm_options.get("tools") or ())
+                                                and len(partial.split()) >= 3
+                                                and JooyeshgarBuyOffer.is_buy_offer_turn(session, partial)
+                                                and not JooyeshgarBuyOffer.matches_pending_confirmation(session, partial)
+                                            )
+                                        )
+                                    )
+                                )
                             if (
                                 pending_cue is None and pending_search and now - pending_since >= 0.16
                                 and transcript_queue.empty() and not session.vad_state.get("pipeline_barge_event")
@@ -19089,7 +19159,7 @@ class Engine:
                                 logger.debug(
                                     "Pipeline STT final enqueued for dialog",
                                     call_id=call_id,
-                                    transcript_preview=str(final or "")[:80],
+                                    transcript_chars=len(str(final or "")),
                                     queue_depth=transcript_queue.qsize(),
                                 )
                             except asyncio.QueueFull:
@@ -19139,18 +19209,23 @@ class Engine:
                 last_heard_reply = ""
                 interrupted_request = ""
                 accepted_epoch = 0
+                base_llm_options = llm_options
+                caller_lookup_retried = False
 
                 async def run_turn(transcript_text: str, *, recovery: bool = False) -> None:
                     nonlocal conversation_history, last_jev_sellers, last_jev_records, last_jev_answer
+                    nonlocal caller_lookup_retried, caller_name_addressed
                     nonlocal final_cue
                     nonlocal pending_reply, pending_reply_ts, last_heard_reply, interrupted_request
                     from .pipelines.jev_routes import (
                         FAQS,
                         SUPPLIERS,
+                        can_acknowledge_slow_question,
                         extract_supplier_records,
                         followup_reply,
                         result_answer,
                         search_candidate,
+                        transfer_candidate,
                     )
                     if not self._pipeline_output_allowed(
                         call_id, session, stage="turn-start"
@@ -19372,13 +19447,16 @@ class Engine:
                     _streaming_handled = False  # Set True when streaming overlap played audio + recorded history
                     closing_overlap_stream_id = None
                     early_ack_played = False
+                    early_ack_started = asyncio.Event()
                     if final_cue is not None and final_cue[0] == transcript_text:
                         _, cue = final_cue
                         final_cue = None
                         await asyncio.gather(cue["task"], return_exceptions=True)
-                        if superseded() or cue["cancelled"].is_set():
+                        # Stopping the cue during STT must not drop the final transcript.
+                        # A newer interruption after this turn started still supersedes it.
+                        if superseded():
                             return
-                        early_ack_played = cue["started"].is_set()
+                        early_ack_played = cue["started"].is_set() and not cue["cancelled"].is_set()
                     early_ack_tail = None
                     turn_start_time = time.time()  # Track turn latency for call history
                     
@@ -19386,11 +19464,113 @@ class Engine:
                     provider_label = getattr(session, 'provider_name', None) or 'unknown'
                     t_start = self._last_transcript_ts.get(call_id)
                     
-                    # Build context with conversation history
-                    # System prompt only in first turn (when history is empty)
+                    asks_caller_identity = live_turns and not recovery and is_caller_identity_question(transcript_text)
+                    correction_reply = None
+                    if live_turns and not recovery and caller_lookup_tool is not None:
+                        if correction := caller_detail_correction(transcript_text):
+                            field, value = correction
+                            if superseded() or not self._pipeline_output_allowed(call_id, session, stage="caller-details"):
+                                return
+                            if field == "name":
+                                session.jooyeshgar_call_name = value
+                                caller_name_addressed = True
+                                if (
+                                    session.pre_call_results.get(CALLER_KNOWN) != "yes"
+                                    and session.jooyeshgar_buy_offer_draft
+                                    and BUY_OFFER in (base_llm_options.get("tools") or ())
+                                    and isinstance(self._tool_registry_for_session(session).get(BUY_OFFER), JooyeshgarBuyOffer)
+                                    and JooyeshgarBuyOffer.is_buy_offer_turn(session, transcript_text)
+                                ):
+                                    tool_calls = [{"name": BUY_OFFER, "parameters": {"first_name": value}}]
+                                else:
+                                    correction_reply = f"باشه، برای همین تماس اسم‌تون رو {value} در نظر می‌گیرم."
+                            elif field == "contact_number":
+                                session.jooyeshgar_call_contact_number = value
+                                correction_reply = "شمارهٔ جایگزین رو برای همین مکالمه گرفتم."
+                            elif field == "profile":
+                                correction_reply = (
+                                    "ویرایش پروفایل از این تماس ممکن نیست. "
+                                    "برای همین مکالمه می‌تونید اسم کامل یا شمارهٔ تماس جایگزین رو بگید."
+                                )
+                            elif field == "full_name_needed":
+                                correction_reply = "لطفاً بگید «اسم کامل من» و بعد اسم و فامیلتون رو بفرمایید."
+                            else:
+                                correction_reply = "لطفاً بگید «شمارهٔ تماس جایگزین» و بعد شماره رو کامل بخونید."
+                            if field in ("name", "contact_number"):
+                                await self._save_session(session, require_current=True)
+                    if (
+                        not recovery and caller_lookup_task is not None and not caller_lookup_task.done()
+                        and (
+                            asks_caller_identity
+                            or (
+                                BUY_OFFER in (base_llm_options.get("tools") or ())
+                                and JooyeshgarBuyOffer.is_buy_offer_turn(session, transcript_text)
+                            )
+                        )
+                    ):
+                        await asyncio.wait({caller_lookup_task}, timeout=1.5)
+                        if superseded() or not self._pipeline_output_allowed(call_id, session, stage="caller-lookup"):
+                            return
+                    if (
+                        asks_caller_identity and caller_lookup_tool is not None and not caller_lookup_retried
+                        and (caller_lookup_task is None or caller_lookup_task.done())
+                        and session.pre_call_results.get(CALLER_KNOWN) not in ("yes", "no")
+                        and not session.pre_call_results.get(INTERNAL_EXTENSION)
+                    ):
+                        caller_lookup_retried = True
+                        await self._refresh_caller_lookup(session, caller_lookup_tool)
+                        if superseded() or not self._pipeline_output_allowed(call_id, session, stage="caller-lookup"):
+                            return
+                    llm_options = base_llm_options
+                    if caller_lookup_tool is not None:
+                        prompt = str(llm_options.get("system_prompt") or "").strip()
+                        guidance = caller_lookup_guidance(
+                            session.pre_call_results, session.caller_number,
+                            call_name=session.jooyeshgar_call_name,
+                            contact_number=session.jooyeshgar_call_contact_number,
+                        )
+                        llm_options = {**llm_options, "system_prompt": f"{prompt}\n\n{guidance}".strip()}
                     context_for_llm = {"prior_messages": _sanitize_for_llm(conversation_history)}
                     jev_faq = (llm_options or {}).get("jev_fast_faq")
                     live_jev = live_turns and isinstance(jev_faq, dict) and jev_faq.get("search") is True
+                    transfer_aliases = jev_faq.get("transfer_aliases") if live_turns and isinstance(jev_faq, dict) else None
+                    if not recovery and isinstance(transfer_aliases, dict) and "blind_transfer" in (llm_options.get("tools") or ()):
+                        tool_registry = self._tool_registry_for_session(session)
+                        transfer = (self._tool_config_for_session(session).get("tools") or {}).get("transfer") or {}
+                        if tool_registry.get("blind_transfer") and transfer.get("enabled") is True:
+                            target = transfer_candidate(transcript_text, transfer_aliases, transfer.get("destinations") or {})
+                            if target:
+                                tool_calls = [{
+                                    "name": "blind_transfer",
+                                    "parameters": {"destination": target},
+                                    "origin": "jev_quick_transfer",
+                                }]
+                                logger.info("Jev matched explicit transfer", call_id=call_id, destination=target)
+                    if (
+                        live_turns and not recovery and not correction_reply and not tool_calls
+                        and not session.jooyeshgar_buy_offer_draft
+                        and BUY_OFFER in (llm_options.get("tools") or ())
+                        and isinstance(self._tool_registry_for_session(session).get(BUY_OFFER), JooyeshgarBuyOffer)
+                        and (title := direct_buy_request_title(transcript_text))
+                    ):
+                        tool_calls = [{"name": BUY_OFFER, "parameters": {"title": title}}]
+                        logger.info("Pipeline recognized an explicit buy request", call_id=call_id)
+                    if (
+                        not recovery and not correction_reply and not tool_calls and session.jooyeshgar_buy_offer_draft
+                        and BUY_OFFER in (llm_options.get("tools") or ())
+                        and isinstance(self._tool_registry_for_session(session).get(BUY_OFFER), JooyeshgarBuyOffer)
+                        and JooyeshgarBuyOffer.matches_pending_confirmation(session, transcript_text)
+                    ):
+                        tool_calls = [{"name": BUY_OFFER, "parameters": {}}]
+                    if (
+                        live_turns and not recovery and not tool_calls
+                        and isinstance(jev_faq, dict) and jev_faq.get("farewell") is True
+                        and "hangup_call" in (llm_options.get("tools") or ())
+                        and explicit_persian_farewell(transcript_text)
+                        and is_closing_for_cue(transcript_text)
+                    ):
+                        tool_calls = [{"name": "hangup_call", "parameters": {}}]
+                        logger.info("Pipeline recognized a standalone Persian farewell", call_id=call_id)
                     search_ack = jev_faq.get("search_ack") if live_jev else None
                     search_ack = search_ack if isinstance(search_ack, dict) else {}
                     search_paths = search_ack.get("wavs")
@@ -19403,14 +19583,40 @@ class Engine:
                     jev_reply = followup_reply(
                         transcript_text, last_jev_sellers, last_jev_answer, records=last_jev_records,
                     )
-                    reply_override = jev_reply
+                    identity_reply = (
+                        caller_identity_reply(
+                            transcript_text, session.pre_call_results, session.caller_number,
+                            call_name=session.jooyeshgar_call_name,
+                            contact_number=session.jooyeshgar_call_contact_number,
+                        )
+                        if asks_caller_identity else None
+                    )
+                    if identity_reply:
+                        logger.info(
+                            "Caller identity answered from lookup state", call_id=call_id,
+                            account_status=session.pre_call_results.get(CALLER_KNOWN) or "unavailable",
+                        )
+                    reply_override = correction_reply or identity_reply or jev_reply
+
+                    def with_caller_address(fragment: str) -> str:
+                        nonlocal caller_name_addressed
+                        if (
+                            not live_turns or caller_name_addressed or recovery or correction_reply or identity_reply or not fragment
+                        ):
+                            return fragment
+                        name = session.jooyeshgar_call_name or registered_caller_name(session.pre_call_results)
+                        if not name or is_closing_for_cue(transcript_text):
+                            return fragment
+                        caller_name_addressed = True
+                        return f"{name} عزیز، {fragment}"
+
                     recovery_resuming_pending = False
                     if recovery:
                         if pending_reply:
                             clean_pending = pending_reply
                             if clean_pending.startswith(_RESUME_BRIDGE_PREFIX):
                                 clean_pending = clean_pending[len(_RESUME_BRIDGE_PREFIX):]
-                            reply_override = f"{_RESUME_BRIDGE_PREFIX}{clean_pending}"
+                            reply_override = clean_pending
                             pending_reply = ""
                             pending_reply_ts = 0.0
                             recovery_resuming_pending = True
@@ -19435,12 +19641,22 @@ class Engine:
                             reply_override = pending_reply
                             if not reply_override and interrupted_request:
                                 llm_transcript = interrupted_request
-                            elif not reply_override and command == "ack" and is_passive_backchannel(transcript_text):
-                                logger.info("Ignoring standalone passive backchannel", call_id=call_id, transcript=transcript_text)
+                            elif not reply_override and command == "ack" and (
+                                is_passive_backchannel(transcript_text)
+                                or (
+                                    len(conversation_history) >= 2
+                                    and conversation_history[-1].get("role") == "assistant"
+                                    and conversation_history[-2].get("role") == "user"
+                                    and is_caller_identity_question(conversation_history[-2].get("content") or "")
+                                )
+                            ):
+                                logger.info("Ignoring standalone passive backchannel", call_id=call_id)
                                 await self._no_input_note_processing(call_id, False)
                                 return
                         if command == "repeat" and not reply_override:
                             reply_override = repeat_reply(transcript_text, last_heard_reply, pending_reply)
+                        if command == "presence":
+                            reply_override = "بله، صداتون رو دارم. بفرمایید."
                         if (
                             command is None
                             and recent_pending
@@ -19603,7 +19819,8 @@ class Engine:
                     )
 
                     if (
-                        _overlap_enabled
+                        not tool_calls
+                        and _overlap_enabled
                         and _adapter_supports_streaming
                         and _use_streaming_pb
                     ):
@@ -19626,7 +19843,6 @@ class Engine:
                         tts_stream_task = None
                         text_q = None
                         early_ack_task = None
-                        early_ack_started = asyncio.Event()
                         early_ack_stop_ev = asyncio.Event()
                         spoken_parts: list[SpokenPart] = []
 
@@ -19678,13 +19894,35 @@ class Engine:
                             jev_cue_scheduled = False
                             if live_jev:
                                 selected_ack_paths = ()
-                                if (
-                                    jev_search_paths and isinstance(wait_audio, dict)
-                                    and wait_audio.get("filler_enabled") and not reply_override
-                                ):
-                                    if matches_search_cue(llm_transcript):
+                                if isinstance(wait_audio, dict) and wait_audio.get("filler_enabled") and not reply_override:
+                                    if jev_search_paths and matches_search_cue(llm_transcript):
                                         selected_ack_paths = jev_search_paths
                                         selected_ack_delay = jev_search_delay
+                                    else:
+                                        buy_offer_ack = jev_faq.get("buy_offer_ack")
+                                        if (
+                                            isinstance(buy_offer_ack, dict)
+                                            and BUY_OFFER in (llm_options.get("tools") or ())
+                                            and isinstance(self._tool_registry_for_session(session).get(BUY_OFFER), JooyeshgarBuyOffer)
+                                            and JooyeshgarBuyOffer.is_buy_offer_turn(session, transcript_text)
+                                        ):
+                                            paths = buy_offer_ack.get("wavs")
+                                            delay = buy_offer_ack.get("delay_ms")
+                                            if isinstance(paths, list):
+                                                selected_ack_paths = tuple(dict.fromkeys(
+                                                    path for path in paths if isinstance(path, str) and path
+                                                ))
+                                                selected_ack_delay = delay if type(delay) is int and 150 <= delay <= 2000 else 450
+                                        if not selected_ack_paths:
+                                            slow_ack = jev_faq.get("slow_question_ack")
+                                            if isinstance(slow_ack, dict) and can_acknowledge_slow_question(transcript_text):
+                                                paths = slow_ack.get("wavs")
+                                                delay = slow_ack.get("delay_ms")
+                                                if isinstance(paths, list) and type(delay) is int and 300 <= delay <= 2000:
+                                                    selected_ack_paths = tuple(dict.fromkeys(
+                                                        path for path in paths if isinstance(path, str) and path
+                                                    ))
+                                                    selected_ack_delay = delay
                             if not _filler_enabled and not recovery and not early_ack_played and selected_ack_paths:
                                 if not is_closing_for_cue(transcript_text):
                                     jev_cue_scheduled = live_jev
@@ -19783,7 +20021,7 @@ class Engine:
 
                             if text_q is not None:
                                 async def _speak_text_q(fragment: str) -> None:
-                                    await text_q.put(speech_text(fragment) if live_turns else fragment)
+                                    await text_q.put(speech_text(with_caller_address(fragment)) if live_turns else fragment)
                                     await asyncio.sleep(0)
                                     if tts_stream_task is not None and tts_stream_task.done():
                                         tts_stream_task.result()
@@ -19820,9 +20058,11 @@ class Engine:
                                         spoken_parts.append(part)
                                     dir_sentence_queues.put_nowait((sq, part))
 
-                                    async def _run_dir_prefetch(frag: str, out_sq: asyncio.Queue) -> None:
+                                    wav_path = _find_local_wav(fragment)
+                                    tts_fragment = fragment if wav_path else with_caller_address(fragment)
+
+                                    async def _run_dir_prefetch(out_sq: asyncio.Queue) -> None:
                                         try:
-                                            wav_path = _find_local_wav(frag)
                                             if wav_path:
                                                 frames = await asyncio.to_thread(
                                                     self._load_local_audio_frames, wav_path, tts_encoding, tts_rate
@@ -19833,7 +20073,7 @@ class Engine:
                                                     return
                                             async with dir_tts_sem:
                                                 audio = pipeline.tts_adapter.synthesize(
-                                                    call_id, speech_text(frag) if live_turns else frag,
+                                                    call_id, speech_text(tts_fragment) if live_turns else tts_fragment,
                                                     pipeline.tts_options,
                                                 )
                                                 async with contextlib.aclosing(interruptible_tokens(audio)) as chunks:
@@ -19847,7 +20087,7 @@ class Engine:
                                         finally:
                                             await out_sq.put(None)
 
-                                    dir_prefetch_tasks.append(asyncio.create_task(_run_dir_prefetch(fragment, sq)))
+                                    dir_prefetch_tasks.append(asyncio.create_task(_run_dir_prefetch(sq)))
 
                                 async def _dir_llm_producer() -> None:
                                     nonlocal sentence_buffer, full_response_text
@@ -20211,7 +20451,7 @@ class Engine:
                             logger.warning(
                                 "Dropping hangup_call tool call (no end-of-call intent detected)",
                                 call_id=call_id,
-                                transcript_preview=normalized_user_text[:120],
+                                transcript_chars=len(normalized_user_text),
                                 guardrail_mode=effective_mode,
                                 markers_source=end_markers_source,
                             )
@@ -20278,7 +20518,7 @@ class Engine:
                     # 1. Synthesize and Play Text (if any)
                     # Skip TTS if streaming path already played audio
                     if response_text and not _streaming_handled:
-                        serial_tts_text = speech_text(response_text) if live_turns else response_text
+                        serial_tts_text = speech_text(with_caller_address(response_text)) if live_turns else response_text
                         # Resolve effective downstream mode: TTS adapter can override global setting.
                         _tts_dm_override = getattr(pipeline.tts_adapter, "downstream_mode_override", "auto") or "auto"
                         logger.debug(f"TTS Adapter DM Override evaluated as: {_tts_dm_override} on adapter {pipeline.tts_adapter.__class__.__name__}")
@@ -20563,15 +20803,27 @@ class Engine:
                                         preview_canonical = str(name or "").strip().lower()
                                     wait_ux_cfg = self._resolve_tool_wait_ux_options(session, pipeline)
                                     jev_search_wait = live_jev and preview_canonical in (SUPPLIERS, FAQS)
+                                    buy_ack_cfg = jev_faq.get("buy_offer_ack") if live_jev and isinstance(jev_faq, dict) else None
+                                    jev_buy_ack_paths = tuple(dict.fromkeys(
+                                        path for path in (buy_ack_cfg.get("wavs") if isinstance(buy_ack_cfg, dict) and isinstance(buy_ack_cfg.get("wavs"), list) else ())
+                                        if isinstance(path, str) and path
+                                    )) if live_jev else ()
+                                    jev_buy_wait = bool(
+                                        live_jev
+                                        and preview_canonical == BUY_OFFER
+                                        and jev_buy_ack_paths
+                                        and JooyeshgarBuyOffer.is_buy_offer_turn(session, transcript_text)
+                                    )
                                     wait_filler_on = (
                                         bool(wait_ux_cfg["filler_enabled"]) and not early_ack_played
+                                        and not early_ack_started.is_set()
                                         and (not jev_search_wait or bool(jev_search_paths))
                                     )
                                     wait_typing_on = bool(wait_ux_cfg["typing_enabled"])
                                     wait_modes = wait_ux_cfg["modes"]
                                     search_tools = wait_ux_cfg["search_tools"]
                                     if (
-                                        (not search_tools or preview_canonical in search_tools)
+                                        (not search_tools or preview_canonical in search_tools or jev_buy_wait)
                                         and preview_canonical not in (
                                             "hangup_call",
                                             "blind_transfer",
@@ -20613,11 +20865,12 @@ class Engine:
                                                 return not wait_stop_ev.is_set()
 
                                             typing_delay = wait_ux_cfg["typing_min_delay_ms"] / 1000
-                                            if jev_search_wait:
+                                            if jev_search_wait or jev_buy_wait:
                                                 typing_delay = max(1.2, typing_delay)
                                             typing_due = wait_started_at + typing_delay
                                             filler_path = wait_mode.get("filler_wav") if wait_mode is not None else None
-                                            use_jev_cue = jev_search_wait and wait_filler_on and bool(jev_search_paths)
+                                            jev_cue_paths = jev_buy_ack_paths if jev_buy_wait else jev_search_paths
+                                            use_jev_cue = (jev_search_wait or jev_buy_wait) and wait_filler_on and bool(jev_cue_paths)
                                             speech_scheduled = wait_filler_on and (
                                                 use_jev_cue or wait_mode is None or bool(filler_path)
                                             )
@@ -20626,6 +20879,8 @@ class Engine:
                                             )
                                             try:
                                                 # A fast response on a keyboard-only turn does not open an idle stream.
+                                                if jev_buy_wait and speech_scheduled and not await wait_while_pending(wait_started_at + 0.16):
+                                                    return
                                                 if typing_delay and not speech_scheduled and not await wait_while_pending(typing_due):
                                                     return
                                                 if wait_stop_ev.is_set():
@@ -20678,7 +20933,7 @@ class Engine:
                                                 played_filler = False
                                                 if wait_mode is not None or use_jev_cue:
                                                     if use_jev_cue:
-                                                        filler_path = self._next_early_ack_wav(jev_search_paths)
+                                                        filler_path = self._next_early_ack_wav(jev_cue_paths)
                                                     elif wait_filler_on and len(ack_paths) > 1 and not wait_stop_ev.is_set():
                                                         filler_path = self._next_early_ack_wav(ack_paths)
                                                     logger.info(
@@ -20753,7 +21008,7 @@ class Engine:
                                                     typing_wav = str(wait_ux_cfg["typing_wav"])
                                                     typing_frames = await asyncio.to_thread(
                                                         self._load_local_audio_frames, typing_wav, w_enc, w_rate,
-                                                        keyboard_bursts=jev_search_wait,
+                                                        keyboard_bursts=(jev_search_wait or jev_buy_wait),
                                                     )
                                                     if typing_frames and not wait_stop_ev.is_set():
                                                         for _ in range(5 if played_filler and not typing_delay else 0):
@@ -20953,14 +21208,38 @@ class Engine:
 
                                     canonical_tool = tool_registry.canonicalize_tool_name(name)
 
-                                    # Handle terminal transfers (blind + live-agent handoff).
-                                    if canonical_tool in ("blind_transfer", "live_agent_transfer") and result.get("status") == "success":
-                                        logger.info("Transfer successful, ending turn loop", tool=name, canonical_tool=canonical_tool)
+                                    if canonical_tool in ("blind_transfer", "live_agent_transfer"):
+                                        if result.get("status") == "success":
+                                            logger.info("Transfer successful, ending turn loop", tool=name, canonical_tool=canonical_tool)
+                                            return
+                                        if superseded() or not self._pipeline_output_allowed(
+                                            call_id, session, stage="transfer-failure-response"
+                                        ):
+                                            return
+                                        failure_reply = (
+                                            "نتونستم تماس رو وصل کنم. بفرمایید، چطور می‌تونم کمکتون کنم؟"
+                                            if live_turns else
+                                            "I couldn't connect the call. How else can I help?"
+                                        )
+                                        try:
+                                            if self._pipeline_tts_uses_streaming(pipeline):
+                                                await self._stream_pipeline_tts_text(
+                                                    call_id, session, pipeline, failure_reply,
+                                                )
+                                            elif not await self._speak_pipeline_transfer_announcement(
+                                                call_id, pipeline, failure_reply, {},
+                                            ):
+                                                return
+                                        except _PipelinePlaybackInterrupted:
+                                            return
+                                        if not superseded():
+                                            conversation_history.append(_ts_msg("assistant", failure_reply))
+                                            session.conversation_history = list(conversation_history)
+                                            await self.session_store.upsert_call(session)
                                         return
-                                    
-                                    # Handle non-terminal tools (e.g., request_transcript)
-                                    # Feed result back to LLM for continuation
-                                    if not result.get("will_hangup") and canonical_tool not in ("blind_transfer", "live_agent_transfer"):
+
+                                    # Feed non-terminal tool results back to the LLM.
+                                    if not result.get("will_hangup"):
                                         if superseded():
                                             if read_only_search:
                                                 save_interrupted_request()
@@ -20985,6 +21264,10 @@ class Engine:
                                         
                                         # A structured matching result can skip the second LLM request.
                                         quick_search_answer = None
+                                        if canonical_tool == BUY_OFFER and isinstance(tool, JooyeshgarBuyOffer):
+                                            spoken_reply = result.get("spoken_reply")
+                                            if isinstance(spoken_reply, str) and spoken_reply:
+                                                quick_search_answer = (spoken_reply, ())
                                         supplier_records: tuple[dict[str, Any], ...] = ()
                                         query = args.get("query")
                                         quick_search = tool_call.get("origin") == "jev_quick_search"
@@ -21001,6 +21284,15 @@ class Engine:
                                             # Only the deterministic answer preserves the result order.
                                             if canonical_tool == SUPPLIERS and quick_search_answer:
                                                 supplier_records = extract_supplier_records(query, result)
+                                                if (
+                                                    not supplier_records
+                                                    and BUY_OFFER in allowed_tools_canonical
+                                                    and isinstance(tool_registry.get(BUY_OFFER), JooyeshgarBuyOffer)
+                                                    and JooyeshgarBuyOffer.can_accept_caller(
+                                                        session.caller_number, getattr(session, "is_outbound", False)
+                                                    )
+                                                ):
+                                                    quick_search_answer = (BUY_OFFER_SUGGESTION, ())
                                         if live_jev and canonical_tool == SUPPLIERS and quick_search_answer is None:
                                             if quick_search:
                                                 quick_search_answer = (
@@ -21086,7 +21378,7 @@ class Engine:
                                                                         return
                                                             async with tts_sem:
                                                                 audio = pipeline.tts_adapter.synthesize(
-                                                                    call_id, speech_text(frag) if live_turns else frag,
+                                                                    call_id, speech_text(with_caller_address(frag)) if live_turns else frag,
                                                                     pipeline.tts_options,
                                                                 )
                                                                 async with contextlib.aclosing(interruptible_tokens(audio)) as chunks:
@@ -21362,7 +21654,7 @@ class Engine:
                                                                 with contextlib.suppress(Exception):
                                                                     await self.streaming_playback_manager.stop_streaming_playback(call_id)
 
-                                                        cont_tts_text = speech_text(response_text) if live_turns else response_text
+                                                        cont_tts_text = speech_text(with_caller_address(response_text)) if live_turns else response_text
                                                         if self._pipeline_tts_uses_streaming(pipeline):
                                                             try:
                                                                 await self._stream_pipeline_tts_text(
@@ -24301,7 +24593,9 @@ class Engine:
             # Execute pre-call tools before provider starts (Milestone 24)
             # This runs CRM lookups etc. and injects results into session for prompt templating
             try:
-                pre_call_results = await self._execute_pre_call_tools(call_id, session)
+                pre_call_results = (
+                    {} if session.pipeline_name else await self._execute_pre_call_tools(call_id, session)
+                )
                 if pre_call_results:
                     # Refresh session after pre-call tools updated it
                     session = await self.session_store.get_by_call_id(call_id)
@@ -25478,8 +25772,20 @@ class Engine:
                     audio.extend(chunk)
             return bytes(audio)
 
+        async def announcement_audio():
+            jev = ((getattr(pipeline, "llm_options", None) or {}).get("jev_fast_faq") or {})
+            wavs = jev.get("transfer_wavs") if isinstance(jev, dict) else None
+            path = wavs.get(message) if isinstance(wavs, dict) else None
+            if handoff and isinstance(path, str) and path:
+                frames = await asyncio.to_thread(self._load_local_audio_frames, path, "mulaw", 8000)
+                if frames:
+                    logger.info("Playing local transfer announcement", call_id=call_id)
+                    return b"".join(frames)
+            audio = await synthesize()
+            return self._pipeline_audio_for_file_playback(pipeline.tts_options, audio) if audio else b""
+
         try:
-            audio = await asyncio.wait_for(synthesize(), remaining()) if handoff else await synthesize()
+            audio = await asyncio.wait_for(announcement_audio(), remaining()) if handoff else await announcement_audio()
             if handoff:
                 latest = await self.session_store.get_by_call_id(call_id)
                 pending = getattr(latest, "pending_deferred_transfer", None)
@@ -25487,7 +25793,6 @@ class Engine:
                     state.cancel()
                     return False
             if audio:
-                audio = self._pipeline_audio_for_file_playback(pipeline.tts_options, audio)
                 startup = self.playback_manager.play_audio(call_id, audio, "pipeline-transfer")
                 playback_id = await asyncio.wait_for(startup, remaining()) if handoff else await startup
                 if playback_id:
@@ -26771,6 +27076,34 @@ class Engine:
             reason="deferred_transfer",
         )
 
+    async def _refresh_caller_lookup(
+        self, session: CallSession, tool: JooyeshgarCallerLookup,
+    ) -> None:
+        from src.tools.context import PreCallContext
+
+        context = PreCallContext(
+            call_id=session.call_id,
+            caller_number=session.caller_number or "",
+            caller_name=session.caller_name,
+            caller_channel_name=session.caller_channel_name,
+            context_name=session.context_name or "",
+        )
+        try:
+            async with asyncio.timeout((tool.definition.timeout_ms or 4000) / 1000):
+                result = await tool.execute(context)
+        except Exception as exc:
+            logger.info("In-call caller lookup unavailable", call_id=session.call_id, error_type=type(exc).__name__)
+            return
+        if session.cleanup_in_progress or session.cleanup_completed:
+            return
+        if result:
+            session.pre_call_results = {**session.pre_call_results, **result}
+            await self._save_session(session, require_current=True)
+        logger.info(
+            "In-call caller lookup finished", call_id=session.call_id,
+            resolved=result.get(CALLER_KNOWN) in ("yes", "no"),
+        )
+
     async def _execute_pre_call_tools(
         self,
         call_id: str,
@@ -26833,6 +27166,7 @@ class Engine:
                 caller_number=session.caller_number or "",
                 called_number=getattr(session, 'called_number', None),
                 caller_name=session.caller_name,
+                caller_channel_name=session.caller_channel_name,
                 context_name=session.context_name or "",
                 call_direction="outbound" if getattr(session, 'is_outbound', False) else "inbound",
                 campaign_id=getattr(session, 'outbound_campaign_id', None),

@@ -324,6 +324,20 @@ def text_contains_marker_word(text: str, markers: Iterable[str]) -> bool:
     return False
 
 
+_PERSIAN_FAREWELL = re.compile(
+    r"(?:(?:باشه|خب|خیلی خب|ممنون|ممنونم|مرسی|فعلا|اوکی) )*"
+    r"(?P<farewell>خدا *حافظ|خدافظ|خدا *نگه *دار|بدرود|به امید دیدار)"
+)
+
+
+def explicit_persian_farewell(text: str) -> str:
+    """Normalize the farewell spelling in a standalone Persian goodbye."""
+    text = re.sub(r"[\u064b-\u065f\u0670]", "", (text or "").replace("\u200c", " "))
+    text = _normalize_text(re.sub(r"[،,.!…]", " ", text))
+    match = _PERSIAN_FAREWELL.fullmatch(text)
+    return text[:match.start("farewell")] + match["farewell"].replace(" ", "") if match else ""
+
+
 def text_contains_end_call_intent(text: str, markers: Iterable[str]) -> bool:
     """
     End-of-call intent matcher with light fuzzy normalization for STT artifacts.
@@ -337,11 +351,13 @@ def text_contains_end_call_intent(text: str, markers: Iterable[str]) -> bool:
     normalized = _normalize_end_call_text(text)
     if not normalized:
         return False
+    markers = tuple(markers)
     if text_contains_marker(normalized, markers):
         return True
-    if normalized != _normalize_text(text):
-        return text_contains_marker(_normalize_text(text), markers)
-    return False
+    if normalized != _normalize_text(text) and text_contains_marker(_normalize_text(text), markers):
+        return True
+    farewell = explicit_persian_farewell(text)
+    return bool(farewell and text_contains_marker(farewell, map(explicit_persian_farewell, markers)))
 
 
 def text_is_short_polite_closing(text: str) -> bool:

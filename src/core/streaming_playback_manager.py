@@ -26,7 +26,7 @@ from src.audio.resampler import (
 from src.core.session_store import SessionStore
 from src.audio.transports.output import OutputFrame, create_output_transport
 from src.core.models import CallSession, GreetingMediaState, PlaybackRef
-from src.pipelines.live_turn import SpokenPlayback
+from src.pipelines.live_turn import EchoLeakageGuard, SpokenPlayback
 from src.config.provider_instances import FULL_AGENT_KINDS_WITH_NATIVE_TTS_GATING
 from src.utils.diagnostic_paths import (
     DEFAULT_DIAGNOSTIC_TAP_DIR,
@@ -3427,14 +3427,8 @@ class StreamingPlaybackManager:
                     if len(conns) > 1:
                         logger.debug("AudioSocket broadcast sent", call_id=call_id, stream_id=stream_id, recipients=len(conns))
                     return True
-                # Record pre-duck 8kHz PCM reference for acoustic echo guard, then apply smooth DUAL ducking.
+                # Apply smooth DUAL ducking before sending the wire audio.
                 if chunk and fmt in ("slin", "slin16"):
-                    if sample_rate == 8000:
-                        ref_buf = stream_info.get("echo_ref_pcm")
-                        if isinstance(ref_buf, bytearray):
-                            ref_buf.extend(chunk)
-                            if len(ref_buf) > 3840:
-                                del ref_buf[: len(ref_buf) - 3840]
                     target_gain = float(stream_info.get("duck_target_gain", 1.0))
                     prev_gain = float(stream_info.get("duck_current_gain", 1.0))
                     if (target_gain < 0.999 or prev_gain < 0.999) and (len(chunk) & 1) == 0:
@@ -3456,6 +3450,11 @@ class StreamingPlaybackManager:
                 if not success:
                     logger.warning("AudioSocket streaming send failed", call_id=call_id, stream_id=stream_id)
                 else:
+                    if chunk and fmt in ("slin", "slin16") and sample_rate == 8000:
+                        ref_buf = stream_info.get("echo_ref_pcm")
+                        if isinstance(ref_buf, bytearray):
+                            ref_buf.extend(chunk)
+                            del ref_buf[:-EchoLeakageGuard.MAX_RING_BYTES]
                     try:
                         _STREAM_TX_BYTES.inc(len(chunk))
                         if call_id in self.active_streams:
@@ -4751,7 +4750,7 @@ class StreamingPlaybackManager:
             info["duck_target_gain"] = max(0.05, min(1.0, float(gain)))
 
     def get_recent_outbound_pcm(self, call_id: str) -> bytes:
-        """Return recent pre-duck 8kHz slin16 outbound audio for echo guard."""
+        """Return recent 8kHz slin16 successfully written to the caller."""
         info = self.active_streams.get(call_id)
         if not info:
             return b""

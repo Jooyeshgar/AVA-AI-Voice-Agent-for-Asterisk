@@ -905,6 +905,7 @@ class MCPToolConfig(BaseModel):
 
     name: str
     expose_as: Optional[str] = None  # Provider-safe name (e.g., mcp_weather_get_forecast)
+    internal_extensions: Dict[str, Dict[str, str]] = Field(default_factory=dict)
     description: Optional[str] = None
 
     # Voice UX

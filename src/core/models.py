@@ -73,6 +73,7 @@ class CallSession:
     caller_channel_id: str
     caller_name: Optional[str] = None     # CALLERID(name) for personalized greetings
     caller_number: Optional[str] = None   # CALLERID(num) for context
+    caller_channel_name: Optional[str] = field(default=None, kw_only=True)
     called_number: Optional[str] = None   # DIALED_NUMBER or __FROM_DID - the number that was dialed
     local_channel_id: Optional[str] = None
     external_media_id: Optional[str] = None
@@ -250,6 +251,9 @@ class CallSession:
 
     # Pre-call tool results (Milestone 24) - CRM lookup data injected into prompts
     pre_call_results: Dict[str, str] = field(default_factory=dict)  # {variable_name: value}
+    jooyeshgar_buy_offer_draft: Optional[Dict[str, Any]] = field(default=None, repr=False)
+    jooyeshgar_call_name: str = field(default="", repr=False)
+    jooyeshgar_call_contact_number: str = field(default="", repr=False)
 
     # Opt-in, bounded enrichment fields. These never control caller identity,
     # routing, consent, transfer, disposition, or external-dialer state.
