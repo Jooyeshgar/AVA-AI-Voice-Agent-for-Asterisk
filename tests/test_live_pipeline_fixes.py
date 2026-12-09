@@ -8,7 +8,7 @@ from src.config import AppConfig
 from src.core.models import CallSession
 from src.core.no_input_watchdog import NoInputPolicy, NoInputWatchdog
 from src.engine import Engine, _PipelinePlaybackInterrupted
-from src.pipelines.base import LLMComponent, LLMResponse, STTComponent, TTSComponent
+from src.pipelines.base import LLMComponent, LLMResponse, ProductClarification, STTComponent, TTSComponent
 from src.pipelines.live_turn import SpokenPlayback
 from src.tools.base import Tool, ToolCategory, ToolDefinition
 from src.tools.registry import ToolRegistry
@@ -1045,10 +1045,12 @@ async def test_supplier_search_reports_evidence_without_stock_claims(monkeypatch
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("transcript", "expected", "should_call_llm", "quick_transfer"), [
     ("یک دو سه هستی", "بله، صداتون رو دارم. بفرمایید.", False, False),
+    (ProductClarification("سلام سلام چطوری رضا جان خوبی"),
+     "ببخشید، اگر دربارهٔ کالایی می‌پرسید، لطفاً اسمش رو دوباره بفرمایید.", False, False),
     ("منو وصل کنید به آقای مظلوم", "نتونستم تماس رو وصل کنم. بفرمایید، چطور می‌تونم کمکتون کنم؟", True, False),
     ("وصلم کنید به آقای مظلوم", "نتونستم تماس رو وصل کنم. بفرمایید، چطور می‌تونم کمکتون کنم؟", False, True),
 ])
-async def test_quick_spoken_reply_for_presence_and_failed_transfer(
+async def test_quick_spoken_reply_for_presence_clarification_and_failed_transfer(
     monkeypatch, transcript, expected, should_call_llm, quick_transfer,
 ):
     engine = _build_engine(monkeypatch, overlap=False)
@@ -1104,6 +1106,61 @@ async def test_quick_spoken_reply_for_presence_and_failed_transfer(
             stt.results.put_nowait(transcript)
             assert await spoken.get() == expected
             assert generated == ([transcript] if should_call_llm else [])
+            await input_queue.put(None)
+            await runner
+    finally:
+        if not runner.done():
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_product_clarification_discards_interrupted_request(monkeypatch):
+    engine = _build_engine(monkeypatch, overlap=False)
+    engine.streaming_playback_manager = _FakePlaybackManager()
+    stt = _ResultStreamingStubSTT()
+    spoken = asyncio.Queue()
+    generated = []
+    previous_question = "قیمت مدل قبلی چنده؟"
+    call_id = "clarification-after-interruption"
+    session = CallSession(call_id=call_id, caller_channel_id=call_id)
+    session.pipeline_name = "p10"
+
+    class InterruptedLLM(LLMComponent):
+        async def generate(self, call_id, text, context, options):
+            generated.append(text)
+            if len(generated) == 1:
+                session.vad_state["pipeline_barge_epoch"] = 1
+            return LLMResponse(text="بفرمایید.", tool_calls=[])
+
+    class CaptureTTS(TTSComponent):
+        async def synthesize(self, call_id, text, options):
+            spoken.put_nowait(text)
+            yield b"\xff" * 160
+
+    resolution = _StubResolution(
+        stt_adapter=stt, llm_adapter=InterruptedLLM(), tts_adapter=CaptureTTS(),
+        stt_options={"streaming": True, "telephone_live_turns": True},
+    )
+    monkeypatch.setattr(engine.pipeline_orchestrator, "get_pipeline", lambda *a, **k: resolution)
+    monkeypatch.setattr(engine.transport_orchestrator, "get_context_config", lambda *a, **k: SimpleNamespace(
+        prompt=None, greeting=None, tools=[], disable_global_in_call_tools=[],
+    ))
+    await engine.session_store.upsert_call(session)
+    engine._pipeline_forced[call_id] = True
+    input_queue = engine._pipeline_queues[call_id] = asyncio.Queue()
+
+    runner = asyncio.create_task(engine._pipeline_runner(call_id))
+    try:
+        async with asyncio.timeout(3):
+            await stt.started.wait()
+            stt.results.put_nowait(previous_question)
+            stt.results.put_nowait(ProductClarification("سلام سلام چطوری رضا جان خوبی"))
+            assert "اسمش رو دوباره بفرمایید" in await spoken.get()
+            assert generated == [previous_question]
+            stt.results.put_nowait("بله")
+            assert await spoken.get() == "بفرمایید."
+            assert generated == [previous_question, "بله"]
             await input_queue.put(None)
             await runner
     finally:

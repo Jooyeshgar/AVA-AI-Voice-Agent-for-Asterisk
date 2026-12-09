@@ -57,6 +57,10 @@ def parse_tool_call_arguments(arguments: Any) -> Dict[str, Any]:
     return decoded
 
 
+class ProductClarification(str):
+    """Local transcript whose product interpretation needs caller confirmation."""
+
+
 @dataclass
 class LLMResponse:
     """Standard response from an LLM, containing text and/or tool calls."""

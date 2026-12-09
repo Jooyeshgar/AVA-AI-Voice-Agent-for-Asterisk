@@ -182,120 +182,10 @@ pipelines:
       llm:
         max_tokens: 160
         jev_fast_faq:
+          tool_routes: true
           decisions_url: http://127.0.0.1:8880/openrouter/alpha/decisions
-          search: true
-          farewell: true
-          direct_sellers: true
-          catalog_aliases: true
-          transfer_aliases:
-            customer_services:
-            - خدمات مشتریان
-            - امور مشتریان
-            sales:
-            - فروش
-            - واحد فروش
-            - امور فروش
-            - بخش فروش
-            support:
-            - پشتیبانی
-            - واحد پشتیبانی
-            - پشتیبانی فنی
-            finance:
-            - مالی
-            - واحد مالی
-            - حسابداری
-            - امور مالی
-            aminzadeh:
-            - امین‌زاده
-            - امینزاده
-            mazloom:
-            - مظلوم
-            raddanipour:
-            - ردانی‌پور
-            - رادانی‌پور
-            - ردانیپور
-            - رادانیپور
-            bandi:
-            - بندی
-            - باندی
-            rezaei:
-            - رضایی
-            shahnazari:
-            - شاه‌نظری
-            - شاهنظری
-            aliyari:
-            - علی‌یاری
-            - علیاری
-          transfer_wavs:
-            الان وصلتون می‌کنم به خدمات مشتریان.: /app/data/ambient/jev-transfer-announcements/customer_services.wav
-            الان وصلتون می‌کنم به واحد فروش.: /app/data/ambient/jev-transfer-announcements/sales.wav
-            الان وصلتون می‌کنم به واحد پشتیبانی.: /app/data/ambient/jev-transfer-announcements/support.wav
-            الان وصلتون می‌کنم به بخش مالی.: /app/data/ambient/jev-transfer-announcements/finance.wav
-            الان وصلتون می‌کنم به امین‌زاده.: /app/data/ambient/jev-transfer-announcements/aminzadeh.wav
-            الان وصلتون می‌کنم به مظلوم.: /app/data/ambient/jev-transfer-announcements/mazloom.wav
-            الان وصلتون می‌کنم به ردانی‌پور.: /app/data/ambient/jev-transfer-announcements/raddanipour.wav
-            الان وصلتون می‌کنم به بندی.: /app/data/ambient/jev-transfer-announcements/bandi.wav
-            الان وصلتون می‌کنم به رضایی.: /app/data/ambient/jev-transfer-announcements/rezaei.wav
-            الان وصلتون می‌کنم به شاه‌نظری.: /app/data/ambient/jev-transfer-announcements/shahnazari.wav
-            الان وصلتون می‌کنم به علی‌یاری.: /app/data/ambient/jev-transfer-announcements/aliyari.wav
-          buy_offer_ack:
-            delay_ms: 160
-            wavs:
-              - /app/data/ambient/jev-short-cues/one-moment.wav
-              - /app/data/ambient/receptionist-gemini/early-wait-moment.wav
-              - /app/data/ambient/receptionist-gemini/early-wait-please.wav
-          slow_question_ack:
-            delay_ms: 320
-            pending_final: true
-            wavs:
-              - /app/data/ambient/jev-short-cues/one-moment.wav
-              - /app/data/ambient/jev-short-cues/quick-look.wav
-          search_ack:
-            delay_ms: 120
-            pending_wavs:
-              - /app/data/ambient/jev-short-cues/one-moment.wav
-            wavs:
-              - /app/data/ambient/jev-short-cues/take-a-look.wav
-              - /app/data/ambient/jev-short-cues/checking.wav
-              - /app/data/ambient/jev-short-cues/one-moment.wav
-              - /app/data/ambient/jev-short-cues/quick-look.wav
-          quick_wavs:
-            تماس‌تون از داخلی ۱۱ اومده که به نام خط هوش مصنوعی ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-11.wav
-            تماس‌تون از داخلی ۱۲ اومده که به نام امین‌زاده ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-12.wav
-            تماس‌تون از داخلی ۱۳ اومده که به نام خط هوش مصنوعی ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-13.wav
-            تماس‌تون از داخلی ۱۴ اومده که به نام مظلوم ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-14.wav
-            تماس‌تون از داخلی ۱۶ اومده که به نام ردانی‌پور ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-16.wav
-            تماس‌تون از داخلی ۱۷ اومده که به نام بندی ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-17.wav
-            تماس‌تون از داخلی ۱۸ اومده که به نام رضایی ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-18.wav
-            تماس‌تون از داخلی ۱۹ اومده که به نام شاه‌نظری ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-19.wav
-            تماس‌تون از داخلی ۲۰ اومده که به نام علی‌یاری ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-20.wav
-            تماس‌تون از داخلی ۲۳ اومده که به نام فکس ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-23.wav
-            تماس‌تون از داخلی ۱۰۰ اومده که به نام فکس ثبت شده.: /app/data/ambient/jooyeshgar-ready-greetings/identity-100.wav
-            "توی نتایج جست‌وجو فروشنده‌ای پیدا نکردم. اگه اسم دیگه‌ای برای محصول هست، بفرمایید.": /app/data/ambient/jooyeshgar-faq/sellers-not-found.wav
-            "توی نتایج جست‌وجو فروشنده‌ای پیدا نکردم. می‌خواید درخواست خرید ثبت کنیم؟": /app/data/ambient/jooyeshgar-buy-offer/suggest.wav
-            "برای ثبت درخواست خرید، اسم و فامیلتون چیه؟": /app/data/ambient/jooyeshgar-buy-offer/ask-name.wav
-            "می‌خواید استان یا توضیحی مثل مدل و تعداد هم به درخواست اضافه کنید؟": /app/data/ambient/jooyeshgar-buy-offer/ask-optional-both.wav
-            "می‌خواید استانتون رو هم به درخواست اضافه کنید؟": /app/data/ambient/jooyeshgar-buy-offer/ask-optional-province.wav
-            "می‌خواید توضیحی مثل مدل یا تعداد هم به درخواست اضافه کنید؟": /app/data/ambient/jooyeshgar-buy-offer/ask-optional-details.wav
-            "باشه، درخواست خرید ثبت نمی‌کنم.": /app/data/ambient/jooyeshgar-buy-offer/cancelled.wav
-          replies:
-            company_name:
-              text: اسم مجموعه‌مون جویشگره.
-              wav: /app/data/ambient/jooyeshgar-faq/company-name.wav
-            about_jooyeshgar:
-              text: جویشگر یه بازار آنلاینه که خریدارها رو به فروشنده‌ها وصل می‌کنه.
-              wav: /app/data/ambient/jooyeshgar-faq/about-jooyeshgar.wav
-            contact_info:
-              text: برای تماس با کارشناسان جویشگر با شماره صفر سی و یک، سی و دو، دوازده، ده، نود و یک تماس بگیرید یا به سایت جویشگر دات کام سر بزنید.
-              wav: /app/data/ambient/jooyeshgar-faq/contact-info.wav
-            clarify_product:
-              text: اسم کامل یا نوع محصول رو می‌فرمایید؟
-              wav: /app/data/ambient/jooyeshgar-faq/clarify-product.wav
-            greeting:
-              text: سلام، خوش اومدید. چطور می‌تونم کمکتون کنم؟
-              wav: /app/data/ambient/jooyeshgar-faq/greeting-short.wav
       tts:
-        tts_base_url: http://127.0.0.1:8880/openrouter/v1/audio/speech
+        tts_base_url: http://127.0.0.1:8880/openrouter/v1/audio/speech?local_fallback=off
         tts_model: google/gemini-3.8-flash-lite-tts
         voice: Kore
         timeout_sec: 18
@@ -466,13 +356,13 @@ no_input:
   final_message: متأسفانه صدایی از شما دریافت نشد؛ هر زمان نیاز به راهنمایی داشتید دوباره تماس بگیرید. خدانگهدار.
 barge_in:
   pipeline_talk_detect_enabled: false
-  pipeline_energy_threshold: 1400
+  pipeline_energy_threshold: 1600
   pipeline_live_energy_threshold: 1200
   pipeline_live_finish_sentence_on_barge: false
   pipeline_live_jev_overlap_enabled: false
   pipeline_live_dual_duck_enabled: false
   pipeline_adaptive_noise_floor_enabled: true
-  pipeline_adaptive_noise_floor_multiplier: 2.8
+  pipeline_adaptive_noise_floor_multiplier: 3.2
   pipeline_adaptive_noise_floor_max_threshold: 2500
   pipeline_live_barge_soft_min_ms: 720
   pipeline_live_barge_sustained_ms: 1000

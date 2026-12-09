@@ -6,7 +6,7 @@ import json
 import re
 import time
 
-from src.pipelines.jev_routes import normalize
+from src.pipelines.jev_routes import SUPPLIERS, normalize, search_candidate
 from src.tools.base import ToolPhase
 from src.tools.mcp_tool import MCPTool
 
@@ -18,6 +18,7 @@ REGISTERED_NAME = "jooyeshgar_registered_name"
 INTERNAL_EXTENSION = "jooyeshgar_internal_extension"
 INTERNAL_LABEL = "jooyeshgar_internal_label"
 BUY_OFFER_SUGGESTION = "توی نتایج جست‌وجو فروشنده‌ای پیدا نکردم. می‌خواید درخواست خرید ثبت کنیم؟"
+BUY_ON_WEBSITE_REPLY = "برای خرید، وارد سایت جویشگر دات کام بشید، اسم محصول رو جست‌وجو کنید و از صفحهٔ آگهی با فروشنده تماس بگیرید."
 _CONFIRM = frozenset(normalize(s) for s in (
     "بله", "آره", "اره", "باشه", "موافقم", "حتما", "حتماً", "بله لطفا", "بله لطفاً",
     "ثبت کن", "ثبت کنید", "بله ثبت کن", "بله ثبت کنید", "آره ثبت کن", "آره ثبت کنید",
@@ -35,7 +36,8 @@ _CONFIRM = frozenset(normalize(s) for s in (
 ))
 _EXPLICIT_REGISTER = re.compile(
     r"(?:(?:بله|آره|اره|باشه|درسته|لطفا|حتما) )*"
-    r"ثبت(?: *ش)? (?:کن(?:ید|ین)?|بکن(?:ید|ین)?|بزن(?:ید|ین)?)(?: لطفا)?"
+    r"(?:(?:این |همین )?(?:درخواست(?: خرید)?|سفارش)(?: رو| را)? )?"
+    r"ثبت(?: *ش)? (?:کن(?:ید|ین|یم)?|بکن(?:ید|ین|یم)?|بزن(?:ید|ین)?)(?: لطفا)?"
 )
 _RECONFIRM = frozenset({"بله سلام", "آره سلام", "اره سلام", "بله فقط", "آره فقط", "اره فقط", "نه نکرد"})
 _BUY_NAME_CHECK = re.compile(
@@ -44,6 +46,24 @@ _BUY_NAME_CHECK = re.compile(
 )
 _BUY_CITY_REPLY = re.compile(r"(?:شهر(?:م| من)?|از شهر) (?P<city>[آ-ی‌ ]{2,40}?)(?: هستم| هست| است)?")
 _BUY_SHORT_CONFIRM = "همین درخواست با اطلاعاتی که خوندم ثبت بشه، بله یا نه؟"
+_BUY_CONTACT_QUESTION = "برای ثبت درخواست از این داخلی، شمارهٔ موبایل یا ثابت‌تون رو بفرمایید."
+_BUY_START_REQUEST = re.compile(
+    r"(?:(?:سلام|درود|ببخشید|آها|آهان|اهان|خیلی خب|خیلی خوب|خب|باشه|لطفا|آره|اره|بله) )*(?:من )?"
+    r"(?:(?:می ?خوام|می ?خواهم|می ?خواستم|خواستم|می ?تونم) )?"
+    r"(?:سفارشی?|درخواست(?: خرید)?) ثبت (?:کن(?:م|یم)|بکن(?:م|یم))"
+)
+_BUY_REFERENT = r"(?:اینو|همینو|(?:این|همین)(?: محصول)? (?:رو|را))"
+_BUY_HELP_MODAL = r"(?:می ?تونم|می ?توانم|باید)"
+_BUY_SITE_HELP = re.compile(
+    r"(?:(?:خب|خوب|خیلی خب|خیلی خوب|اوکی|آها|آهان|باشه|ممنون) )*"
+    r"(?:(?:اگه|اگر) )?(?:(?:من )?(?:بخوام|می ?خوام|می ?خواهم) "
+    rf"(?:{_BUY_REFERENT} )?بخرمش? (?:باید )?"
+    r"(?:چی ?کار|چه کار) کنم|"
+    r"(?:چه شکلی|چه جوری|چجوری|چطور|چگونه|از کجا) "
+    rf"(?:(?:{_BUY_HELP_MODAL} )?(?:{_BUY_REFERENT} )?|{_BUY_REFERENT} {_BUY_HELP_MODAL} )"
+    r"(?:بخرمش?|خرید کنم|سفارش(?:شون|ش|ش رو|ش را)? بدم)|"
+    r"برای خرید(?: (?:این|همین) محصول)? (?:باید )?(?:چی ?کار|چه کار) کنم)"
+)
 
 _WAIT_BEFORE_REGISTER = re.compile(
     r"(?:(?:بله|آره|اره|باشه|درسته|نه|خیر) )?صبر(?: *ش)? کن(?:ید|ین)?"
@@ -461,8 +481,42 @@ class JooyeshgarCallerLookup(MCPTool):
 
 class JooyeshgarBuyOffer(MCPTool):
     @staticmethod
-    def can_accept_caller(caller_number, is_outbound=False):
-        return bool(not is_outbound and _caller_number(caller_number))
+    def can_accept_caller(caller_number, is_outbound=False, *, internal_extension=None):
+        return bool(not is_outbound and (
+            _caller_number(caller_number)
+            or (internal_extension and str(caller_number).strip() == internal_extension)
+        ))
+
+    @staticmethod
+    def is_explicit_start(text):
+        return bool(_BUY_START_REQUEST.fullmatch(normalize(text or "")))
+
+    @staticmethod
+    def purchase_after_search(text, *, found, offered, explicit_title=False):
+        intent = normalize(text or "")
+        if not found and offered:
+            if intent in _DECLINE or intent in _HARD_CANCEL:
+                return "decline"
+            if _confirms_registration(intent) or intent in _OPTIONAL_YES or intent in ("آره لطفا", "اره لطفا"):
+                return "draft"
+        wants_purchase = explicit_title or JooyeshgarBuyOffer.is_explicit_start(text) or _BUY_SITE_HELP.fullmatch(intent) or re.fullmatch(
+            r"(?:(?:خب|خیلی خب|آها|آهان|باشه|ممنون) )*(?:من )?"
+            r"(?:می ?خوام|می ?خواهم) (?:(?:اینو|این رو|این را|همینو|همین رو|همین را|این محصول رو) )?(?:بخرمش?|خرید کنم)",
+            intent,
+        )
+        if wants_purchase:
+            if found:
+                return "website"
+            return "draft" if offered and (explicit_title or JooyeshgarBuyOffer.is_explicit_start(text)) else "offer"
+        return None
+
+    @staticmethod
+    def previous_product_for_purchase(history):
+        if len(history) >= 2 and history[-1].get("role") == "assistant" and history[-2].get("role") == "user":
+            candidate = search_candidate(history[-2].get("content") or "", catalog_aliases=True)
+            if candidate and candidate[0] == SUPPLIERS:
+                return candidate[1]
+        return None
 
     @staticmethod
     def is_buy_offer_turn(session, text):
@@ -475,7 +529,7 @@ class JooyeshgarBuyOffer(MCPTool):
             if intent in _HARD_CANCEL or (stage == "confirm" and intent in _DECLINE):
                 return False
             return True
-        if _BUY_OFFER_INIT_RE.search(intent):
+        if _BUY_OFFER_INIT_RE.search(intent) or JooyeshgarBuyOffer.is_explicit_start(text):
             return True
         history = getattr(session, "conversation_history", None) or []
         return bool(
@@ -499,6 +553,8 @@ class JooyeshgarBuyOffer(MCPTool):
         ):
             return False
         stage = draft.get("stage", "confirm")
+        if stage == "collect_contact":
+            return bool(intent or re.search(r"\d", text or ""))
         if stage == "confirm":
             return (
                 _confirms_registration(intent) or intent in _DECLINE or intent in _HARD_CANCEL
@@ -527,6 +583,8 @@ class JooyeshgarBuyOffer(MCPTool):
             parts.append(f"{'در' if args.get('city') else 'از'} استان {args['province']}")
         if args.get("details"):
             parts.append(f"با توضیح «{_spoken_fragment(args['details'])}»")
+        if session.pre_call_results.get(INTERNAL_EXTENSION) and args.get("caller_number"):
+            parts.append(f"با شمارهٔ تماس {_speak_caller_number(args['caller_number'])}")
         summary = "، ".join(parts)
         return f"درخواست خرید {summary} رو برای بررسی ثبت کنم، بله یا نه؟"
 
@@ -607,20 +665,6 @@ class JooyeshgarBuyOffer(MCPTool):
 
     async def execute(self, parameters, context):
         session = await context.get_session() if hasattr(context, "get_session") else None
-        number = _caller_number(context.caller_number)
-        if not number:
-            ext = (session.pre_call_results or {}).get(INTERNAL_EXTENSION) if session else None
-            if ext:
-                digits = str(ext).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
-                return self._reply(
-                    f"تماس‌تون از داخلی {digits} اومده و شمارهٔ تلفن بیرونی ارسال نشده؛ "
-                    "برای ثبت درخواست خرید باید با شمارهٔ موبایل یا ثابت تماس بگیرید.",
-                    "failed",
-                )
-            return self._reply(
-                "شمارهٔ تماس شما برای سامانه ارسال نشده و بدون شمارهٔ تلفن نمی‌تونم درخواست خرید ثبت کنم.",
-                "failed",
-            )
         if session is None or session.cleanup_in_progress or session.cleanup_completed:
             return self._reply("ثبت درخواست انجام نشد.", "failed")
         if getattr(session, "is_outbound", False):
@@ -633,12 +677,48 @@ class JooyeshgarBuyOffer(MCPTool):
         active_draft = isinstance(draft, dict) and time.monotonic() <= draft.get("expires", 0)
         draft_stage = draft.get("stage", "confirm") if active_draft else None
         active_prev = dict(draft.get("arguments") or {}) if active_draft else {}
+        ext = session.pre_call_results.get(INTERNAL_EXTENSION)
+        number = _caller_number(context.caller_number)
+        if not number and not self.can_accept_caller(context.caller_number, internal_extension=ext):
+            return self._reply("شمارهٔ تماس شما برای سامانه ارسال نشده و بدون شمارهٔ تلفن نمی‌تونم درخواست خرید ثبت کنم.", "failed")
         city_reply = _BUY_CITY_REPLY.fullmatch(current)
         city = _name(parameters.get("city")) or (_name(city_reply["city"]) if city_reply else "")
 
         if current in _HARD_CANCEL:
             session.jooyeshgar_buy_offer_draft = None
             return self._reply("باشه، درخواست خرید ثبت نمی‌کنم.")
+
+        if not number:
+            if draft_stage == "collect_contact":
+                if current in _DECLINE:
+                    session.jooyeshgar_buy_offer_draft = None
+                    return self._reply("باشه، درخواست خرید ثبت نمی‌کنم.")
+                raw = context.user_input or ""
+                correction = caller_detail_correction(raw) or caller_detail_correction(f"شماره تماس جایگزین {raw}")
+                if correction and correction[0] == "contact_number":
+                    session.jooyeshgar_call_contact_number = correction[1]
+                elif not (correction and correction[0] in ("invalid_number", "profile")):
+                    spoken_digits = {**{word: str(i) for i, word in enumerate(_ONES)}, "شیش": "6"}
+                    tokens = normalize(raw).translate(_DIGIT_TRANS).split()
+                    num_tokens = [t for t in tokens if (t.isascii() and t.isdigit()) or t in spoken_digits]
+                    if num_tokens:
+                        digits = "".join(spoken_digits.get(t, t) for t in num_tokens)
+                        parsed_num = _caller_number(("+" if "+" in raw else "") + digits)
+                        if parsed_num:
+                            session.jooyeshgar_call_contact_number = parsed_num
+                parameters = active_prev
+            number = _caller_number(session.jooyeshgar_call_contact_number)
+            if not number:
+                session.jooyeshgar_buy_offer_draft = {
+                    "stage": "collect_contact",
+                    "arguments": {k: parameters[k] for k in ("title", "details", "city", "province", "first_name") if k in parameters},
+                    "question": _BUY_CONTACT_QUESTION,
+                    "expires": time.monotonic() + 60,
+                }
+                return self._reply(_BUY_CONTACT_QUESTION)
+            if draft_stage == "collect_contact":
+                session.jooyeshgar_buy_offer_draft = None
+                active_draft, draft_stage, active_prev = False, None, {}
 
         if active_draft and draft_stage == "optional":
             new_details = _field(parameters.get("details"), 240)
@@ -702,9 +782,10 @@ class JooyeshgarBuyOffer(MCPTool):
             )
             return self._continue_confirmation(draft, question)
 
+        prev_bot_msg = normalize(history[-2].get("content") or "") if len(history) >= 2 else ""
         accepted_suggestion = (
             confirmed and not active_draft and reply_to_assistant
-            and normalize(history[-2].get("content") or "") == normalize(BUY_OFFER_SUGGESTION)
+            and (prev_bot_msg == normalize(BUY_OFFER_SUGGESTION) or "درخواست خرید" in prev_bot_msg)
         )
         if confirmed and not accepted_suggestion:
             if not reply_to_draft:

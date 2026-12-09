@@ -33,8 +33,8 @@ from ..audio import (
 )
 from ..config import AppConfig, OpenAIProviderConfig
 from ..logging_config import get_logger
-from .base import LLMComponent, STTComponent, TTSComponent, LLMResponse
-from .jev_routes import ASK, FAQS, SUPPLIERS, ask_candidate, normalize, search_candidate
+from .base import LLMComponent, STTComponent, TTSComponent, LLMResponse, ProductClarification
+from .jev_routes import ASK, FAQS, SUPPLIERS, ask_candidate, normalize, search_candidate, transfer_candidate
 from ..tools.registry import tool_registry
 from ..tools.telephony.hangup_policy import text_contains_end_call_intent
 
@@ -42,6 +42,20 @@ logger = get_logger(__name__)
 _JEV_DECISIONS_URL_VAR: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "jev_decisions_url", default=None
 )
+_BUY_OFFER_TOOL = "mcp_jooyeshgar_create_buy_offer"
+_BUY_START_REQUEST = re.compile(
+    r"(?:(?:سلام|ببخشید|لطفا|خب|آره|اره|بله) )*(?:(?:می ?تونم|می ?خوام|می ?خواهم|می ?شه|امکانش هست) )?"
+    r"(?:یه |یک )?(?:سفارش|درخواست خرید) (?:ثبت کنم|ثبت کنیم|ثبت کن|ثبت بشه|بدم)"
+)
+_DIRECT_FAQ = re.compile(
+    r"(?:(?:سلام|ببخشید|لطفا) )*(?:چطور|چجوری|چگونه) "
+    r"(?:(?:توی|در|تو) جویشگر )?(?:ثبت نام کنم|محصول ثبت کنم|حساب کاربری بسازم)"
+)
+_DIRECT_SUPPLIER = re.compile(
+    r"(?:(?:سلام|ببخشید|لطفا) )*(?:فروشنده|تامین کننده|تأمین کننده) .+ "
+    r"(?:پیدا کن(?:ید)?|معرفی کن(?:ید)?)"
+)
+_DIRECT_LOOKUPS = {FAQS: _DIRECT_FAQ, SUPPLIERS: _DIRECT_SUPPLIER}
 
 
 # Shared helpers -----------------------------------------------------------------
@@ -364,20 +378,20 @@ class OpenAISTTAdapter(STTComponent):
             raise RuntimeError(f"OpenAI STT request failed (status {status}): {(body_text or '')[:256]}")
 
         resp_fmt = (merged.get("response_format") or "json").lower()
-        transcript = self._parse_transcript(body, response_format=resp_fmt)
+        payload = self._parse_transcription(body, response_format=resp_fmt)
+        transcript = payload.get("text")
+        transcript = transcript.strip() if isinstance(transcript, str) else ""
         self._pending_final_calls.discard(call_id)
         if transcript:
             self._last_partial_by_call.pop(call_id, None)
+            if resp_fmt == "json" and payload.get("clarification") == "repeat_product":
+                transcript = ProductClarification(transcript)
         elif resp_fmt == "json":
-            try:
-                payload_json = json.loads(body.decode("utf-8"))
-                if isinstance(payload_json, dict) and payload_json.get("stt_pending") is True:
-                    self._pending_final_calls.add(call_id)
-                partial = payload_json.get("partial") if isinstance(payload_json, dict) else None
-                if isinstance(partial, str) and partial.strip():
-                    self._last_partial_by_call[call_id] = partial.strip()
-            except Exception:
-                pass
+            if payload.get("stt_pending") is True:
+                self._pending_final_calls.add(call_id)
+            partial = payload.get("partial")
+            if isinstance(partial, str) and partial.strip():
+                self._last_partial_by_call[call_id] = partial.strip()
         log_fn = logger.info if transcript else logger.debug
         log_fn(
             "OpenAI STT transcript received",
@@ -395,20 +409,15 @@ class OpenAISTTAdapter(STTComponent):
         self._session = factory()
 
     @staticmethod
-    def _parse_transcript(payload: bytes, *, response_format: str) -> str:
-        fmt = (response_format or "json").lower()
-        if fmt == "text":
-            return payload.decode("utf-8", errors="ignore").strip()
-
-        try:
-            data = json.loads(payload.decode("utf-8"))
-        except Exception:
-            return payload.decode("utf-8", errors="ignore").strip()
-
-        text = data.get("text")
-        if isinstance(text, str):
-            return text.strip()
-        return ""
+    def _parse_transcription(payload: bytes, *, response_format: str) -> dict:
+        if response_format != "text":
+            try:
+                data = json.loads(payload)
+            except (UnicodeDecodeError, ValueError):
+                pass
+            else:
+                return data if isinstance(data, dict) else {}
+        return {"text": payload.decode("utf-8", errors="ignore")}
 
     def _compose_options(self, runtime_options: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         runtime_options = runtime_options or {}
@@ -868,6 +877,10 @@ class OpenAILLMAdapter(LLMComponent):
         }
         if candidate and candidate[0] == ASK:
             criteria["ask"] = "The caller asks about Jooyeshgar services, membership, pricing/plans, buy offers, or selling on Jooyeshgar."
+        if candidate and candidate[0] == "blind_transfer":
+            criteria["transfer"] = "The caller requests to speak to the specifically named person or department now. Exclude questions about contact details, availability, negative requests and multiple destinations."
+        if candidate and candidate[0] == _BUY_OFFER_TOOL:
+            criteria["buy_offer"] = "The caller wants to start their own purchase request now. Exclude general questions about how ordering works, cancellations and any request with another intent."
         payload = {
             "model": "typesafe/jev-1.14",
             "state": transcript,
@@ -903,6 +916,10 @@ class OpenAILLMAdapter(LLMComponent):
             return ""
         if candidate:
             tool, query = candidate
+            if tool == "blind_transfer" and choice == "transfer" and probability >= 0.92:
+                return {"name": tool, "parameters": {"destination": query}, "origin": "jev_quick_transfer"}
+            if tool == _BUY_OFFER_TOOL and choice == "buy_offer" and probability >= 0.88:
+                return {"name": tool, "parameters": {}, "origin": "jev_quick_buy_offer"}
             if (tool, choice) in ((SUPPLIERS, "supplier"), (FAQS, "faq")) and probability >= 0.50:
                 return {
                     "id": f"call_{uuid.uuid4().hex}", "name": tool,
@@ -1007,10 +1024,22 @@ class OpenAILLMAdapter(LLMComponent):
             candidate = search_candidate(transcript, catalog_aliases=config.get("catalog_aliases") is True)
         if candidate and candidate[0] == "clarify_product":
             return config, replies, candidate
-        if allowed is None and (candidate or config.get("ask") is True or config.get("farewell") is True):
+        extended = config.get("tool_routes") is True
+        if allowed is None and (candidate or extended or config.get("ask") is True or config.get("farewell") is True):
             allowed = self._in_call_tool_schemas(self._compose_options(options), tool_registry)
         if candidate and not self._tool_supports_arg(allowed or [], candidate[0], "query"):
             candidate = None
+        if not candidate and extended:
+            aliases = config.get("transfer_aliases")
+            destinations = (options or {}).get("jev_transfer_destinations")
+            if isinstance(aliases, dict) and isinstance(destinations, dict):
+                if self._tool_supports_arg(allowed or [], "blind_transfer", "destination"):
+                    destination = transfer_candidate(transcript, aliases, destinations, allow_conversation_request=True)
+                    if destination:
+                        candidate = ("blind_transfer", destination)
+            if not candidate and _BUY_START_REQUEST.fullmatch(normalize(transcript)):
+                if self._tool_supports_arg(allowed or [], _BUY_OFFER_TOOL):
+                    candidate = (_BUY_OFFER_TOOL, "")
         if not candidate and config.get("ask") is True:
             ask_q = ask_candidate(transcript)
             if ask_q and self._tool_supports_arg(allowed or [], ASK, "question"):
@@ -1032,6 +1061,10 @@ class OpenAILLMAdapter(LLMComponent):
             return False
         config, replies, candidate = self._resolve_jev_candidate(partial, options, allowed)
         if not isinstance(config, dict) or (candidate and candidate[0] == "clarify_product"):
+            return False
+        direct = _DIRECT_LOOKUPS.get(candidate[0]) if candidate and config.get("tool_routes") is True else None
+        if direct and direct.fullmatch(normalize(partial)):
+            self.clear_jev_prefetch(call_id)
             return False
         if not (candidate or (replies and self._is_jev_faq_candidate(partial))):
             return False
@@ -1089,29 +1122,22 @@ class OpenAILLMAdapter(LLMComponent):
         context: Dict[str, Any],
         options: Dict[str, Any],
     ) -> AsyncIterator[str]:
-        normal_stream = self._generate_regular_stream(call_id, transcript, context, options)
-        config = (options or {}).get("jev_fast_faq", self._pipeline_defaults.get("jev_fast_faq"))
-        replies = config.get("replies") if isinstance(config, dict) and isinstance(config.get("replies"), dict) else {}
-        candidate = None
-        if isinstance(config, dict) and config.get("search") is True:
-            candidate = search_candidate(transcript, catalog_aliases=config.get("catalog_aliases") is True)
+        config, replies, candidate = self._resolve_jev_candidate(transcript, options)
         if candidate and candidate[0] == "clarify_product":
             self._pending_tool_calls_by_call[call_id] = []
             yield "اسم کامل یا نوع محصول رو می‌فرمایید؟"
             return
-        allowed = None
-        if candidate or (isinstance(config, dict) and (config.get("ask") is True or config.get("farewell") is True)):
-            allowed = self._in_call_tool_schemas(self._compose_options(options), tool_registry)
-        if candidate:
-            if not self._tool_supports_arg(allowed or [], candidate[0], "query"):
-                candidate = None
-        if not candidate and isinstance(config, dict) and config.get("ask") is True:
-            ask_q = ask_candidate(transcript)
-            if ask_q and self._tool_supports_arg(allowed or [], ASK, "question"):
-                candidate = (ASK, ask_q)
-        if not candidate and isinstance(config, dict) and config.get("farewell") is True:
-            if self._is_jev_farewell_candidate(transcript) and self._tool_supports_arg(allowed or [], "hangup_call"):
-                candidate = ("farewell", "")
+        if candidate and config and config.get("tool_routes") is True:
+            tool, query = candidate
+            direct = _DIRECT_LOOKUPS.get(tool)
+            if direct and direct.fullmatch(normalize(transcript)):
+                self.clear_jev_prefetch(call_id)
+                self._pending_tool_calls_by_call[call_id] = [{
+                    "name": tool, "parameters": {"query": query}, "origin": "jev_quick_search",
+                }]
+                return
+
+        normal_stream = self._generate_regular_stream(call_id, transcript, context, options)
         async with aclosing(normal_stream):
             if not isinstance(config, dict) or not (candidate or (replies and self._is_jev_faq_candidate(transcript))):
                 async for chunk in normal_stream:
@@ -1143,7 +1169,7 @@ class OpenAILLMAdapter(LLMComponent):
                         await asyncio.gather(stream_first, return_exceptions=True)
                         if isinstance(quick_reply, dict):
                             self._pending_tool_calls_by_call[call_id] = [quick_reply]
-                            logger.info("Pipeline Jev selected a search tool", call_id=call_id, tool=quick_reply["name"])
+                            logger.info("Pipeline Jev selected a tool", call_id=call_id, tool=quick_reply["name"])
                         else:
                             self._pending_tool_calls_by_call[call_id] = []
                             logger.info("Pipeline Jev selected a fixed reply", call_id=call_id)

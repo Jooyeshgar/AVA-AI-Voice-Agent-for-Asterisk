@@ -114,7 +114,7 @@ from .core.outbound_store import get_outbound_store
 from .utils.audio_capture import AudioCaptureManager
 from .utils.diagnostic_paths import DEFAULT_DIAGNOSTIC_CAPTURE_DIR
 from .utils.voice_catalog import GROK_FOREIGN_VOICE_IDS, known_voice_map
-from src.pipelines.base import LLMResponse
+from src.pipelines.base import LLMResponse, ProductClarification
 from .pipelines.google import GoogleGenerationIncompleteError
 from .pipelines.live_turn import (
     AcousticBargeClassifier,
@@ -144,7 +144,7 @@ from src.tools.telephony.hangup_policy import (
 )
 from src.tools.runtime_config import ToolConfigPolicyError
 from src.tools.jooyeshgar_mcp import (
-    BUY_OFFER, BUY_OFFER_SUGGESTION, CALLER_KNOWN, CALLER_LOOKUP, FIRST_NAME, INTERNAL_EXTENSION,
+    BUY_OFFER, BUY_OFFER_SUGGESTION, BUY_ON_WEBSITE_REPLY, CALLER_KNOWN, CALLER_LOOKUP, FIRST_NAME, INTERNAL_EXTENSION,
     JooyeshgarBuyOffer, JooyeshgarCallerLookup, caller_detail_correction, caller_identity_reply,
     caller_lookup_guidance, direct_buy_request_title, is_caller_identity_question,
     registered_caller_name,
@@ -9247,6 +9247,7 @@ class Engine:
             wav_path = self._next_early_ack_wav(tuple(clips))
             cue_frames = clips[wav_path]
             idx = 0
+            next_tick = loop.time()
             while idx < len(cue_frames):
                 if not self.streaming_playback_manager.is_stream_active(call_id, stream_id):
                     break
@@ -9280,13 +9281,17 @@ class Engine:
                             clip=os.path.basename(wav_path),
                         )
                     idx += 1
-                if stop_ev is not None:
+                    next_tick = max(next_tick + 0.020, loop.time())
+                wait_dt = max(0.002, min(0.020, next_tick - loop.time())) if not queue.empty() else 0.0
+                if wait_dt <= 0.0:
+                    await asyncio.sleep(0)
+                elif stop_ev is not None:
                     try:
-                        await asyncio.wait_for(stop_ev.wait(), timeout=0.020)
+                        await asyncio.wait_for(stop_ev.wait(), timeout=wait_dt)
                     except asyncio.TimeoutError:
                         pass
                 else:
-                    await asyncio.sleep(0.020)
+                    await asyncio.sleep(wait_dt)
 
             if (
                 typing_path
@@ -18919,6 +18924,7 @@ class Engine:
             async def play_pending_cue(state):
                 if (
                     state["stop"].is_set() or not session.audio_capture_enabled
+                    or session.vad_state.get("spoken_wait_cue_played")
                     or self.streaming_playback_manager.active_streams.get(call_id)
                     or not self._pipeline_output_allowed(call_id, session, stage="stt-wait-cue")
                 ):
@@ -18936,11 +18942,13 @@ class Engine:
                 session.vad_state["pipeline_stt_cue"] = state
                 try:
                     logger.info("Pipeline STT wait cue scheduled", call_id=call_id)
-                    await self._play_pipeline_early_ack(
+                    played_pending = await self._play_pipeline_early_ack(
                         call_id, stream_id, queue, wav_paths=pending_wavs,
                         encoding="mulaw", sample_rate=8000, delay_ms=0,
                         started=state["started"], stop_ev=state["stop"],
                     )
+                    if played_pending or state["started"].is_set():
+                        session.vad_state["spoken_wait_cue_played"] = True
                     await self._put_pipeline_stream_chunk(call_id, stream_id, queue, None)
                     await self.streaming_playback_manager.stop_streaming_playback(call_id, drain=True)
                 except _PipelinePlaybackInterrupted:
@@ -18948,7 +18956,7 @@ class Engine:
                 finally:
                     session.vad_state.pop("pipeline_stt_cue", None)
 
-            def prefetch_search(text: str) -> None:
+            def prefetch_search(text: str = "", *, candidate: tuple[str, str] | None = None) -> None:
                 nonlocal last_speculative_query
                 from .pipelines.jev_routes import FAQS, SUPPLIERS, search_candidate
 
@@ -18959,7 +18967,7 @@ class Engine:
                     return
                 aliases = jev_options.get("catalog_aliases") is True
                 authorized_tools = set(llm_options.get("tools") or ())
-                candidate = search_candidate(text, catalog_aliases=aliases)
+                candidate = candidate or search_candidate(text, catalog_aliases=aliases)
                 if (
                     candidate is None or candidate == last_speculative_query
                     or candidate[0] not in (SUPPLIERS, FAQS) or candidate[0] not in authorized_tools
@@ -18998,10 +19006,12 @@ class Engine:
                         stt_started = None
                     if session.cleanup_in_progress or session.cleanup_completed:
                         return
-                    transcript = (transcript or "").strip()
+                    clarify_product = isinstance(transcript, ProductClarification)
+                    if not clarify_product:
+                        transcript = (transcript or "").strip()
                     pop_partial = getattr(pipeline.stt_adapter, "pop_partial", None)
                     partial = pop_partial(call_id) if live_turns and callable(pop_partial) else ""
-                    if live_turns and (transcript or partial):
+                    if live_turns and not clarify_product and (transcript or partial):
                         prefetch_search(transcript or partial)
                     if (
                         live_turns
@@ -19204,6 +19214,7 @@ class Engine:
                 last_jev_sellers: tuple[str, ...] = ()
                 last_jev_records: tuple[dict[str, Any], ...] = ()
                 last_jev_answer = ""
+                last_supplier_search: tuple[str, bool] | None = None
                 pending_reply = ""
                 pending_reply_ts = 0.0
                 last_heard_reply = ""
@@ -19212,17 +19223,23 @@ class Engine:
                 base_llm_options = llm_options
                 caller_lookup_retried = False
 
-                async def run_turn(transcript_text: str, *, recovery: bool = False) -> None:
+                async def run_turn(
+                    transcript_text: str, *, recovery: bool = False, clarify_product: bool = False,
+                ) -> None:
                     nonlocal conversation_history, last_jev_sellers, last_jev_records, last_jev_answer
+                    nonlocal last_supplier_search
                     nonlocal caller_lookup_retried, caller_name_addressed
                     nonlocal final_cue
                     nonlocal pending_reply, pending_reply_ts, last_heard_reply, interrupted_request
+                    turn_spoken_wait_cue = bool(session.vad_state.pop("spoken_wait_cue_played", False))
                     from .pipelines.jev_routes import (
                         FAQS,
                         SUPPLIERS,
+                        canonical_product,
                         can_acknowledge_slow_question,
                         extract_supplier_records,
                         followup_reply,
+                        normalize,
                         result_answer,
                         search_candidate,
                         transfer_candidate,
@@ -19457,6 +19474,8 @@ class Engine:
                         if superseded():
                             return
                         early_ack_played = cue["started"].is_set() and not cue["cancelled"].is_set()
+                        if early_ack_played:
+                            turn_spoken_wait_cue = True
                     early_ack_tail = None
                     turn_start_time = time.time()  # Track turn latency for call history
                     
@@ -19486,7 +19505,13 @@ class Engine:
                                     correction_reply = f"باشه، برای همین تماس اسم‌تون رو {value} در نظر می‌گیرم."
                             elif field == "contact_number":
                                 session.jooyeshgar_call_contact_number = value
-                                correction_reply = "شمارهٔ جایگزین رو برای همین مکالمه گرفتم."
+                                draft = session.jooyeshgar_buy_offer_draft
+                                if not (
+                                    BUY_OFFER in (base_llm_options.get("tools") or ())
+                                    and isinstance(draft, dict) and draft.get("stage") == "collect_contact"
+                                    and JooyeshgarBuyOffer.matches_pending_confirmation(session, transcript_text)
+                                ):
+                                    correction_reply = "شمارهٔ جایگزین رو برای همین مکالمه گرفتم."
                             elif field == "profile":
                                 correction_reply = (
                                     "ویرایش پروفایل از این تماس ممکن نیست. "
@@ -19533,12 +19558,25 @@ class Engine:
                     context_for_llm = {"prior_messages": _sanitize_for_llm(conversation_history)}
                     jev_faq = (llm_options or {}).get("jev_fast_faq")
                     live_jev = live_turns and isinstance(jev_faq, dict) and jev_faq.get("search") is True
+                    route_purchase = live_turns and isinstance(jev_faq, dict) and jev_faq.get("tool_routes") is True
+                    purchase_reply = None
+                    if (
+                        live_jev and route_purchase and last_supplier_search and last_supplier_search[1]
+                        and not recovery and not correction_reply and not tool_calls and not pending_reply
+                        and not session.jooyeshgar_buy_offer_draft
+                        and normalize(transcript_text) in {"خیلی خوب", "خیلی خب", "خوبه", "اوکی", "باشه"}
+                    ):
+                        logger.info("Keeping search context after a short acknowledgment", call_id=call_id)
+                        await self._no_input_note_processing(call_id, False)
+                        return
                     transfer_aliases = jev_faq.get("transfer_aliases") if live_turns and isinstance(jev_faq, dict) else None
                     if not recovery and isinstance(transfer_aliases, dict) and "blind_transfer" in (llm_options.get("tools") or ()):
                         tool_registry = self._tool_registry_for_session(session)
                         transfer = (self._tool_config_for_session(session).get("tools") or {}).get("transfer") or {}
                         if tool_registry.get("blind_transfer") and transfer.get("enabled") is True:
-                            target = transfer_candidate(transcript_text, transfer_aliases, transfer.get("destinations") or {})
+                            destinations = transfer.get("destinations") or {}
+                            llm_options = {**llm_options, "jev_transfer_destinations": destinations}
+                            target = transfer_candidate(transcript_text, transfer_aliases, destinations)
                             if target:
                                 tool_calls = [{
                                     "name": "blind_transfer",
@@ -19551,17 +19589,49 @@ class Engine:
                         and not session.jooyeshgar_buy_offer_draft
                         and BUY_OFFER in (llm_options.get("tools") or ())
                         and isinstance(self._tool_registry_for_session(session).get(BUY_OFFER), JooyeshgarBuyOffer)
-                        and (title := direct_buy_request_title(transcript_text))
                     ):
-                        tool_calls = [{"name": BUY_OFFER, "parameters": {"title": title}}]
-                        logger.info("Pipeline recognized an explicit buy request", call_id=call_id)
+                        title = direct_buy_request_title(transcript_text)
+                        purchase_action = None
+                        if route_purchase and last_supplier_search:
+                            query, found = last_supplier_search
+                            if not title or canonical_product(title) == canonical_product(query):
+                                last_bot_text = normalize(conversation_history[-1].get("content") or "") if (
+                                    conversation_history and conversation_history[-1].get("role") == "assistant"
+                                ) else ""
+                                offered = bool(
+                                    last_bot_text == normalize(BUY_OFFER_SUGGESTION)
+                                    or (not found and "درخواست خرید" in last_bot_text)
+                                )
+                                purchase_action = JooyeshgarBuyOffer.purchase_after_search(
+                                    transcript_text, found=found, offered=offered, explicit_title=bool(title),
+                                )
+                                purchase_reply = {
+                                    "website": BUY_ON_WEBSITE_REPLY,
+                                    "offer": BUY_OFFER_SUGGESTION,
+                                    "decline": "باشه، درخواست خرید ثبت نمی‌کنم.",
+                                }.get(purchase_action)
+                                if purchase_action == "draft":
+                                    title = title or query
+                        if not purchase_reply and (title or JooyeshgarBuyOffer.is_explicit_start(transcript_text)):
+                            title = title or JooyeshgarBuyOffer.previous_product_for_purchase(conversation_history)
+                            if not title and last_supplier_search:
+                                title = last_supplier_search[0]
+                            tool_calls = [{"name": BUY_OFFER, "parameters": {"title": title} if title else {}}]
+                            logger.info("Pipeline recognized an explicit buy request", call_id=call_id)
                     if (
                         not recovery and not correction_reply and not tool_calls and session.jooyeshgar_buy_offer_draft
                         and BUY_OFFER in (llm_options.get("tools") or ())
                         and isinstance(self._tool_registry_for_session(session).get(BUY_OFFER), JooyeshgarBuyOffer)
-                        and JooyeshgarBuyOffer.matches_pending_confirmation(session, transcript_text)
                     ):
-                        tool_calls = [{"name": BUY_OFFER, "parameters": {}}]
+                        _draft = session.jooyeshgar_buy_offer_draft
+                        _dstage = _draft.get("stage") if isinstance(_draft, dict) else None
+                        _clean_tx = (transcript_text or "").strip()
+                        if JooyeshgarBuyOffer.matches_pending_confirmation(session, transcript_text):
+                            tool_calls = [{"name": BUY_OFFER, "parameters": {}}]
+                        elif _dstage == "collect_name" and _clean_tx and "؟" not in _clean_tx and "?" not in _clean_tx and 1 <= len(normalize(_clean_tx).split()) <= 5:
+                            tool_calls = [{"name": BUY_OFFER, "parameters": {"first_name": normalize(_clean_tx)}}]
+                        elif _dstage == "optional" and _clean_tx and "؟" not in _clean_tx and "?" not in _clean_tx and len(normalize(_clean_tx).split()) <= 16:
+                            tool_calls = [{"name": BUY_OFFER, "parameters": {"details": _clean_tx}}]
                     if (
                         live_turns and not recovery and not tool_calls
                         and isinstance(jev_faq, dict) and jev_faq.get("farewell") is True
@@ -19596,7 +19666,11 @@ class Engine:
                             "Caller identity answered from lookup state", call_id=call_id,
                             account_status=session.pre_call_results.get(CALLER_KNOWN) or "unavailable",
                         )
-                    reply_override = correction_reply or identity_reply or jev_reply
+                    reply_override = correction_reply or identity_reply or purchase_reply or jev_reply
+                    if clarify_product:
+                        tool_calls.clear()
+                        reply_override = "ببخشید، اگر دربارهٔ کالایی می‌پرسید، لطفاً اسمش رو دوباره بفرمایید."
+                        logger.info("Pipeline requested product clarification after STT disagreement", call_id=call_id)
 
                     def with_caller_address(fragment: str) -> str:
                         nonlocal caller_name_addressed
@@ -19626,7 +19700,7 @@ class Engine:
                             )
                         else:
                             reply_override = "ببخشید، می‌شه دوباره بگید؟"
-                    elif live_turns:
+                    elif live_turns and not clarify_product:
                         recent_pending = bool(pending_reply) and (time.monotonic() - pending_reply_ts) <= 15.0
                         command = spoken_command(transcript_text, has_pending_reply=recent_pending)
                         if command:
@@ -19712,6 +19786,7 @@ class Engine:
                                     pending_reply_ts = time.monotonic()
                                     await self._no_input_note_processing(call_id, False)
                                     return
+                    if live_turns and not recovery:
                         if pending_reply and not jev_reply:
                             last_jev_sellers = ()
                             last_jev_records = ()
@@ -19719,17 +19794,20 @@ class Engine:
                         pending_reply = ""
                         pending_reply_ts = 0.0
                         interrupted_request = ""
-                    if not reply_override:
+                    if clarify_product or not reply_override:
                         last_jev_sellers = ()
                         last_jev_records = ()
                         last_jev_answer = ""
+                        last_supplier_search = None
 
                     # ── Pipeline filler audio: instant ack before LLM ──
                     # Uses fire-and-forget: synthesize filler, push all chunks, send
                     # EOS sentinel, then stop_streaming_playback so the slot is free
                     # for the real LLM→TTS streaming overlap that follows.
                     _streaming_cfg = getattr(self.config, "streaming", None)
-                    _filler_enabled = not live_jev and bool(getattr(_streaming_cfg, "pipeline_filler_enabled", False))
+                    _filler_enabled = not (live_jev or clarify_product) and bool(
+                        getattr(_streaming_cfg, "pipeline_filler_enabled", False)
+                    )
                     if _filler_enabled and pipeline.tts_adapter:
                         _filler_phrases = getattr(_streaming_cfg, "pipeline_filler_phrases", None) or []
                         if _filler_phrases:
@@ -19858,6 +19936,8 @@ class Engine:
                                 task.cancel()
                             result, = await asyncio.gather(task, return_exceptions=True)
                             early_ack_played = result is True
+                            if early_ack_played or early_ack_started.is_set():
+                                turn_spoken_wait_cue = True
 
                         try:
                             self._assign_session_provider(session, "pipeline")
@@ -19923,7 +20003,7 @@ class Engine:
                                                         path for path in paths if isinstance(path, str) and path
                                                     ))
                                                     selected_ack_delay = delay
-                            if not _filler_enabled and not recovery and not early_ack_played and selected_ack_paths:
+                            if not _filler_enabled and not recovery and not early_ack_played and not turn_spoken_wait_cue and selected_ack_paths:
                                 if not is_closing_for_cue(transcript_text):
                                     jev_cue_scheduled = live_jev
                                     early_ack_task = asyncio.create_task(self._play_pipeline_early_ack(
@@ -20774,6 +20854,21 @@ class Engine:
                         )
 
                         tool_turn_latency_recorded = False
+                        if live_jev and jev_faq.get("tool_routes") is True and len(tool_calls) > 1:
+                            lookups = []
+                            for pending in tool_calls:
+                                name = tool_registry.canonicalize_tool_name(pending.get("name"))
+                                args = pending.get("parameters") or {}
+                                if (
+                                    name not in (SUPPLIERS, FAQS) or not isinstance(args, dict)
+                                    or set(args) != {"query"} or not isinstance(args["query"], str)
+                                    or not args["query"].strip()
+                                ):
+                                    break
+                                lookups.append((name, args["query"]))
+                            else:
+                                for lookup in lookups:
+                                    prefetch_search(candidate=lookup)
                         for tool_call in tool_calls:
                             name = tool_call.get("name")
                             args = tool_call.get("parameters") or {}
@@ -20814,9 +20909,16 @@ class Engine:
                                         and jev_buy_ack_paths
                                         and JooyeshgarBuyOffer.is_buy_offer_turn(session, transcript_text)
                                     )
+                                    _buy_draft_instant = bool(
+                                        preview_canonical == BUY_OFFER
+                                        and isinstance(session.jooyeshgar_buy_offer_draft, dict)
+                                        and session.jooyeshgar_buy_offer_draft.get("stage") != "confirm"
+                                    )
                                     wait_filler_on = (
                                         bool(wait_ux_cfg["filler_enabled"]) and not early_ack_played
                                         and not early_ack_started.is_set()
+                                        and not turn_spoken_wait_cue
+                                        and not _buy_draft_instant
                                         and (not jev_search_wait or bool(jev_search_paths))
                                     )
                                     wait_typing_on = bool(wait_ux_cfg["typing_enabled"])
@@ -20974,6 +21076,8 @@ class Engine:
                                                             await self._put_pipeline_stream_chunk(
                                                                 call_id, w_sid, wait_stream_q, frame
                                                             )
+                                                            if not played_filler:
+                                                                turn_spoken_wait_cue = True
                                                             played_filler = True
                                                             next_tick += 0.020
                                                             await wait_while_pending(next_tick)
@@ -20989,6 +21093,8 @@ class Engine:
                                                             break
                                                         if w_chunk:
                                                             filler_bytes += len(w_chunk)
+                                                            if not played_filler:
+                                                                turn_spoken_wait_cue = True
                                                             played_filler = True
                                                             await self._put_pipeline_stream_chunk(
                                                                 call_id, w_sid, wait_stream_q, w_chunk
@@ -21269,6 +21375,7 @@ class Engine:
                                             if isinstance(spoken_reply, str) and spoken_reply:
                                                 quick_search_answer = (spoken_reply, ())
                                         supplier_records: tuple[dict[str, Any], ...] = ()
+                                        verified_supplier_search = False
                                         query = args.get("query")
                                         quick_search = tool_call.get("origin") == "jev_quick_search"
                                         if live_jev and len(tool_calls) == 1 and canonical_tool == SUPPLIERS and not quick_search:
@@ -21276,20 +21383,24 @@ class Engine:
                                             quick_search = search_candidate(
                                                 llm_transcript, catalog_aliases=jev_faq.get("catalog_aliases") is True,
                                             ) == (canonical_tool, query)
-                                        if quick_search and isinstance(query, str):
+                                        if isinstance(query, str) and (
+                                            quick_search or (live_jev and route_purchase and len(tool_calls) == 1 and canonical_tool == SUPPLIERS)
+                                        ):
                                             quick_search_answer = result_answer(
                                                 canonical_tool, query, result,
                                                 direct_sellers=isinstance(jev_faq, dict) and jev_faq.get("direct_sellers") is True,
                                             )
                                             # Only the deterministic answer preserves the result order.
                                             if canonical_tool == SUPPLIERS and quick_search_answer:
+                                                verified_supplier_search = True
                                                 supplier_records = extract_supplier_records(query, result)
                                                 if (
                                                     not supplier_records
                                                     and BUY_OFFER in allowed_tools_canonical
                                                     and isinstance(tool_registry.get(BUY_OFFER), JooyeshgarBuyOffer)
                                                     and JooyeshgarBuyOffer.can_accept_caller(
-                                                        session.caller_number, getattr(session, "is_outbound", False)
+                                                        session.caller_number, getattr(session, "is_outbound", False),
+                                                    internal_extension=session.pre_call_results.get(INTERNAL_EXTENSION),
                                                     )
                                                 ):
                                                     quick_search_answer = (BUY_OFFER_SUGGESTION, ())
@@ -21549,6 +21660,9 @@ class Engine:
                                                             conversation_history.append(_ts_msg("assistant", response_text))
                                                             session.conversation_history = list(conversation_history)
                                                             await self.session_store.upsert_call(session)
+                                                        if canonical_tool == SUPPLIERS and isinstance(query, str) and query.strip() and not pending_reply:
+                                                            _recs = supplier_records or extract_supplier_records(query, result)
+                                                            last_supplier_search = (query, bool(_recs))
                                                         if quick_search_answer and not pending_reply:
                                                             last_jev_answer = quick_search_answer[0].replace("\n", " ")
                                                             last_jev_sellers = quick_search_answer[1]
@@ -21693,6 +21807,9 @@ class Engine:
                                                                         pid,
                                                                         timeout_sec=(duration_sec + 3.0),
                                                                     )
+                                                        if canonical_tool == SUPPLIERS and isinstance(query, str) and query.strip() and not pending_reply:
+                                                            _recs = supplier_records or extract_supplier_records(query, result)
+                                                            last_supplier_search = (query, bool(_recs))
                                                         if quick_search_answer and not pending_reply:
                                                             last_jev_answer = quick_search_answer[0].replace("\n", " ")
                                                             last_jev_sellers = quick_search_answer[1]
@@ -22067,7 +22184,10 @@ class Engine:
                     else:
                         await cancel_flush()
                     try:
-                        await run_turn(aggregated)
+                        await run_turn(
+                            aggregated,
+                            clarify_product=isinstance(pending_segments[-1], ProductClarification),
+                        )
                     finally:
                         if live_turns:
                             session.vad_state.pop("pipeline_barge_event", None)
@@ -22121,7 +22241,7 @@ class Engine:
                         if transcript is None:
                             await maybe_respond(force=True)
                             break
-                        normalized = (transcript or "").strip()
+                        normalized = transcript if isinstance(transcript, ProductClarification) else transcript.strip()
                         if not normalized:
                             if pending_segments and flush_task is None:
                                 await schedule_flush()

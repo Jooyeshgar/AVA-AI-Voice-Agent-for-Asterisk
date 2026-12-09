@@ -9,6 +9,7 @@ import pytest
 
 from src.audio.resampler import convert_pcm16le_to_target_format
 from src.config import AppConfig, OpenAIProviderConfig
+from src.pipelines.base import ProductClarification
 from src.pipelines.openai import OpenAISTTAdapter, OpenAILLMAdapter, OpenAITTSAdapter
 from src.pipelines.orchestrator import PipelineOrchestrator
 from src.tools.base import ToolPhase
@@ -137,10 +138,14 @@ class _FakeStreamingSession(_FakeSession):
 
 
 @pytest.mark.asyncio
-async def test_openai_stt_adapter_transcribes(monkeypatch):
+@pytest.mark.parametrize("clarification", [None, "repeat_product"])
+async def test_openai_stt_adapter_transcribes(clarification):
     app_config = _build_app_config()
     provider_config = OpenAIProviderConfig(**app_config.providers["openai"])
-    body = json.dumps({"text": "hello"}).encode("utf-8")
+    payload = {"text": "سلام چطوری رضا جان خوبی"}
+    if clarification:
+        payload["clarification"] = clarification
+    body = json.dumps(payload).encode("utf-8")
     fake_session = _FakeSession(body)
     adapter = OpenAISTTAdapter(
         "openai_stt",
@@ -155,7 +160,8 @@ async def test_openai_stt_adapter_transcribes(monkeypatch):
 
     audio_buffer = b"\x00\x10" * 160  # 10 ms @ 16 kHz
     transcript = await adapter.transcribe("call-1", audio_buffer, 16000, {})
-    assert transcript == "hello"
+    assert transcript == payload["text"]
+    assert isinstance(transcript, ProductClarification) == bool(clarification)
     request = fake_session.requests[0]
     assert request["url"].endswith("/audio/transcriptions")
     assert request["headers"]["Authorization"] == "Bearer test-key"

@@ -261,12 +261,14 @@ async def test_hard_cancel_during_optional_and_decline_during_confirm():
 
 
 @pytest.mark.asyncio
-async def test_internal_extension_rejected_and_can_accept_caller():
+async def test_known_internal_extension_collects_contact_before_review_and_submission():
     assert not JooyeshgarBuyOffer.can_accept_caller("13")
+    assert JooyeshgarBuyOffer.can_accept_caller("13", internal_extension="13")
+    assert not JooyeshgarBuyOffer.can_accept_caller("13", internal_extension="14")
     assert not JooyeshgarBuyOffer.can_accept_caller("09134751376", is_outbound=True)
     assert JooyeshgarBuyOffer.can_accept_caller("09134751376")
 
-    tool, call = make_tool(JooyeshgarBuyOffer, BUY_OFFER, {})
+    tool, call = make_tool(JooyeshgarBuyOffer, BUY_OFFER, {"structuredContent": {"message": "ثبت شد."}})
     session = CallSession(
         call_id="call", caller_channel_id="call", caller_number="13",
         pre_call_results={"jooyeshgar_internal_extension": "13"},
@@ -275,10 +277,78 @@ async def test_internal_extension_rejected_and_can_accept_caller():
         call_id="call", caller_number="13", user_input_recorded=True,
         user_input="درخواست خرید", get_session=AsyncMock(return_value=session),
     )
-    res = await tool.execute({"title": "فیلتر"}, context)
-    assert res["status"] == "failed"
-    assert "داخلی ۱۳" in res["message"]
+    res = await tool.execute({"title": "فیلتر", "first_name": "رضا احمدی", "province": "تهران", "details": "دو عدد"}, context)
+    assert "شماره" in res["message"]
+    assert session.jooyeshgar_buy_offer_draft["stage"] == "collect_contact"
+    session.conversation_history = [{"role": "assistant", "content": res["message"]}]
+    assert tool.matches_pending_confirmation(session, "۰۹۱۲۳۴۵۶۷۸۹")
+    context.user_input = "بله"
+    assert (await tool.execute({}, context))["message"] == res["message"]
     call.assert_not_awaited()
+    context.user_input = "صفر نه یک دو سه چهار پنج شیش هفت هشت نه"
+    result = await tool.execute({}, context)
+    assert session.jooyeshgar_buy_offer_draft["stage"] == "confirm"
+    assert "فیلتر" in result["message"] and "شمارهٔ تماس" in result["message"]
+    call.assert_not_awaited()
+    context.user_input = "بله"
+    session.conversation_history = [
+        {"role": "assistant", "content": result["message"]},
+        {"role": "user", "content": context.user_input},
+    ]
+    assert (await tool.execute({}, context))["message"] == "ثبت شد."
+    assert call.await_args.kwargs["arguments"] == {
+        "caller_number": "09123456789", "title": "فیلتر", "first_name": "رضا احمدی",
+        "province": "تهران", "details": "دو عدد",
+    }
+
+
+def test_standalone_purchase_start_from_logged_call():
+    assert JooyeshgarBuyOffer.is_explicit_start("سلام میخواستم درخواست ثبت کنم")
+    assert JooyeshgarBuyOffer.is_explicit_start("سلام، خواستم درخواست ثبت کنم.")
+    assert not JooyeshgarBuyOffer.is_explicit_start("سلام نمیخواستم درخواست ثبت کنم")
+    assert not JooyeshgarBuyOffer.is_explicit_start("سلام میخواستم درخواست ثبت کنم ولی الان نه")
+
+
+def test_purchase_followup_reuses_only_immediately_previous_product_question():
+    assert JooyeshgarBuyOffer.is_explicit_start("آها خیلی خب من می‌تونم سفارش ثبت کنم.")
+    assert not JooyeshgarBuyOffer.is_explicit_start("چطور می‌تونم سفارش ثبت کنم؟")
+    assert not JooyeshgarBuyOffer.is_explicit_start("آها خیلی خب من می‌تونم سفارش ثبت کنم یا نه")
+    history = [
+        {"role": "user", "content": "سلام کلسیم کلرید دارین؟"},
+        {"role": "assistant", "content": "دو فروشنده پیدا کردم."},
+    ]
+    assert JooyeshgarBuyOffer.previous_product_for_purchase(history) == "کلسیم کلراید"
+    history += [{"role": "user", "content": "آدرس سایت چیه؟"}, {"role": "assistant", "content": "جویشگر دات کام."}]
+    assert JooyeshgarBuyOffer.previous_product_for_purchase(history) is None
+
+
+@pytest.mark.parametrize(("text", "found", "offered", "expected"), [
+    ("می‌خوام این رو بخرم", True, False, "website"),
+    ("اوکی بخوام بخرم باید چیکار کنم؟", True, False, "website"),
+    ("خب بخوام بخرم باید چیکار کنم؟", True, False, "website"),
+    ("خوب میخوام بخرم باید چیکار کنم", True, False, "website"),
+    ("چه شکلی سفارششون بدم؟", True, False, "website"),
+    ("چه شکلی سفارششون بدم؟", False, True, "offer"),
+    ("چه شکلی سفارششون بدم و قیمتش چنده؟", True, False, None),
+    ("چطور می‌تونم اینو بخرم؟", True, False, "website"),
+    ("چطور اینو می‌تونم بخرم؟", True, False, "website"),
+    ("از کجا می‌تونم همین محصول رو بخرم؟", True, False, "website"),
+    ("از کجا می‌تونم همین محصول رو بخرم؟", False, False, "offer"),
+    ("چطور اینو می‌تونم بخرم و قیمتش چنده؟", True, False, None),
+    ("برای خرید این محصول باید چیکار کنم؟", True, False, "website"),
+    ("چطور می‌تونم اینو بخرم؟", False, False, "offer"),
+    ("چطور می‌تونم اینو بخرم و قیمتش چنده؟", True, False, None),
+    ("آها خیلی خب من می‌تونم سفارش ثبت کنم.", True, False, "website"),
+    ("می‌خوام بخرمش", False, False, "offer"),
+    ("می‌خوام این رو بخرم", False, True, "offer"),
+    ("آره لطفاً", False, True, "draft"),
+    ("آره لطفاً", False, False, None),
+    ("می‌خوام سفارش ثبت کنم", False, True, "draft"),
+    ("نه ممنون", False, True, "decline"),
+    ("قیمتش چنده؟", True, False, None),
+])
+def test_purchase_followup_distinguishes_listings_from_buy_offers(text, found, offered, expected):
+    assert JooyeshgarBuyOffer.purchase_after_search(text, found=found, offered=offered) == expected
 
 
 @pytest.mark.asyncio

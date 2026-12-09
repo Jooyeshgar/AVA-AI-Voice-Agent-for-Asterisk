@@ -1,4 +1,4 @@
-"""Scoped Jev routes for Jooyeshgar's read-only phone searches."""
+"""Scoped Jev routes for Jooyeshgar's phone calls."""
 import re
 from typing import Any
 
@@ -77,15 +77,24 @@ _TRANSFER_REQUESTS = tuple(re.compile(pattern) for pattern in (
     rf"{_TRANSFER_LEAD}{_TRANSFER_OBJECT}{_TRANSFER_VERB} (?:به |با )?{_TRANSFER_TITLE}(?P<destination>.+?)(?: لطفا)?",
     rf"{_TRANSFER_LEAD}{_TRANSFER_OBJECT}(?:به|با) {_TRANSFER_TITLE}(?P<destination>.+?) {_TRANSFER_OBJECT}{_TRANSFER_VERB}(?: لطفا)?",
 ))
+_TRANSFER_CONVERSATION_REQUEST = re.compile(
+    rf"{_TRANSFER_LEAD}(?:(?:می تونم|میتونم) )?با {_TRANSFER_TITLE}(?P<destination>.+?) "
+    r"(?:صحبت|حرف) (?:کنم|بزنم)(?: لطفا)?"
+)
 
 
-def transfer_candidate(transcript: str, aliases: dict, destinations: dict) -> str | None:
+def transfer_candidate(
+    transcript: str, aliases: dict, destinations: dict, *, allow_conversation_request: bool = False,
+) -> str | None:
     """Match an explicit transfer to exactly one authorized destination."""
     if not transcript or len(transcript) > 140 or "\n" in transcript or _UNSAFE.search(transcript):
         return None
     text = normalize(transcript)
     choices = set()
-    for request in _TRANSFER_REQUESTS:
+    requests = _TRANSFER_REQUESTS
+    if allow_conversation_request:
+        requests += (_TRANSFER_CONVERSATION_REQUEST,)
+    for request in requests:
         match = request.fullmatch(text)
         if not match:
             continue
@@ -122,7 +131,7 @@ def search_candidate(
     )
     text = re.sub(r"^(?:اسم(?:ش)?\s+)?(?:محصول|کالا|جنس)\s+", "", text)
     if re.search(r"^(?:چطور|چجوری|چگونه|چه طوری|روش)\b", text) and re.search(
-        r"ثبت نام|نام نویسی|ثبت محصول|عضویت|پیگیری سفارش|ثبت سفارش|ایجاد حساب|درج محصول|خرید کنم|سفارش بدم|آگهی بذارم|آگهی بزارم", text
+        r"ثبت نام|نام نویسی|ثبت محصول|محصول ثبت کنم|عضویت|پیگیری سفارش|ثبت سفارش|ایجاد حساب|حساب کاربری بسازم|درج محصول|خرید کنم|سفارش بدم|آگهی بذارم|آگهی بزارم", text
     ):
         return FAQS, transcript.strip()
     text = re.sub(r"^(?:شما|توی جویشگر|در جویشگر|تو جویشگر|توی سایت|تو سایت|اینجا)\s+", "", text)

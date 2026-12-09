@@ -830,6 +830,80 @@ def test_oscilloscope_lookup_ignores_small_talk_and_verifies_bilingual_listing_t
     assert text == "فروشنده ابزار این محصول رو آگهی کرده."
 
 
+@pytest.mark.parametrize(("phrase", "tool", "arg", "value"), [
+    ("لطفا فروشنده پمپ آب پیدا کنید", SUPPLIERS, "query", "پمپ آب"),
+    ("چطور در جویشگر ثبت‌نام کنم؟", FAQS, "query", "چطور در جویشگر ثبت‌نام کنم؟"),
+])
+async def test_explicit_lookups_skip_jev_and_luna(app_config, phrase, tool, arg, value):
+    adapter = OpenAILLMAdapter("openai_llm", app_config, OpenAIProviderConfig(api_key="test-key"), {
+        "jev_fast_faq": {"search": True, "tool_routes": True},
+    })
+    adapter._choose_jev_faq = AsyncMock()
+    adapter._generate_regular_stream = MagicMock()
+    adapter._in_call_tool_schemas = lambda *_: [{"function": {"name": tool, "parameters": {
+        "properties": {arg: {"type": "string"}}, "required": [arg],
+    }}}]
+
+    assert not adapter.prefetch_jev_decision("call", phrase, {})
+    assert [part async for part in adapter.generate_stream("call", phrase, {}, {})] == []
+    assert adapter._pending_tool_calls_by_call["call"] == [{
+        "name": tool, "parameters": {arg: value}, "origin": "jev_quick_search",
+    }]
+    adapter._choose_jev_faq.assert_not_called()
+    adapter._generate_regular_stream.assert_not_called()
+
+
+@pytest.mark.parametrize(("phrase", "candidate"), [
+    ("میتونم با آقای مظلوم صحبت کنم؟", ("blind_transfer", "mazloom")),
+    ("می‌تونم سفارش ثبت کنم؟", ("mcp_jooyeshgar_create_buy_offer", "")),
+    ("با آقای مظلوم یا فروش صحبت کنم؟", None),
+    ("با آقای مظلوم صحبت نکنم", None),
+    ("چطور سفارش ثبت کنم؟", None),
+])
+async def test_extended_jev_routes_race_only_with_grounded_arguments(app_config, phrase, candidate):
+    adapter = OpenAILLMAdapter("openai_llm", app_config, OpenAIProviderConfig(api_key="test-key"), {
+        "jev_fast_faq": {"search": True, "tool_routes": True, "transfer_aliases": {"mazloom": ["مظلوم"]},
+                         "decisions_url": "http://127.0.0.1:8880/mock"},
+    })
+    opts = {"jev_transfer_destinations": {"mazloom": {}}}
+    adapter._in_call_tool_schemas = lambda *_: [
+        {"function": {"name": "blind_transfer", "parameters": {
+            "properties": {"destination": {"type": "string"}}, "required": ["destination"],
+        }}},
+        {"function": {"name": "mcp_jooyeshgar_create_buy_offer"}},
+    ]
+    luna_started = asyncio.Event()
+
+    async def normal(*_):
+        luna_started.set()
+        if candidate:
+            await asyncio.Future()
+        yield "مسیر عادی"
+
+    async def decision_json():
+        await luna_started.wait()
+        choice = "transfer" if candidate[0] == "blind_transfer" else "buy_offer"
+        return {"answers": {"route": {"choice": choice, "probabilities": {choice: 0.96}}}}
+
+    adapter._generate_regular_stream = normal
+    response = MagicMock(status=200, json=AsyncMock(side_effect=decision_json))
+    adapter._session = MagicMock(closed=False)
+    adapter._session.post.return_value.__aenter__.return_value = response
+    if candidate and candidate[0] == "blind_transfer":
+        assert adapter._resolve_jev_candidate(phrase, {})[2] is None
+    async with asyncio.timeout(1):
+        output = [part async for part in adapter.generate_stream("call", phrase, {}, opts)]
+    if candidate:
+        assert output == []
+        call, = adapter._pending_tool_calls_by_call["call"]
+        assert call["name"] == candidate[0]
+        assert call["parameters"] == ({"destination": candidate[1]} if candidate[1] else {})
+        adapter._session.post.assert_called_once()
+    else:
+        assert output == ["مسیر عادی"]
+        adapter._session.post.assert_not_called()
+
+
 @pytest.mark.parametrize(("phrase", "expected"), [
     ("سلام، می‌تونید من رو با آقای مظلوم وصل کنید؟", "mazloom"),
     ("میشه وصل کنید آقای علیاری؟", "aliyari"),
