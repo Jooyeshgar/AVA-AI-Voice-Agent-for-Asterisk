@@ -12717,7 +12717,10 @@ class Engine:
                     if live_turns:
                         # Retain the start of a caller utterance until local VAD
                         # confirms it. Forward it once, with the triggering frame.
-                        max_bytes = 2 * pcm_rate * 960 // 1000
+                        sustained_ms = int(getattr(cfg, "pipeline_live_barge_sustained_ms", 520) or 520)
+                        # The classifier allows up to one quarter silence within the speech span.
+                        preroll_ms = max(960, (sustained_ms * 4 + 2) // 3 + 120)
+                        max_bytes = 2 * (pcm_rate * preroll_ms // 1000)
                         preroll = (session.vad_state.get("pipeline_barge_preroll", b"") + pcm_bytes)[-max_bytes:]
                         session.vad_state["pipeline_barge_preroll"] = preroll
                         session.vad_state["pipeline_barge_preroll_rate"] = pcm_rate
@@ -12902,6 +12905,9 @@ class Engine:
                                 if classifier is not None
                                 else int(getattr(session, "barge_in_candidate_ms", 0) or 0)
                             )
+                            if classifier is not None:
+                                speech_span_ms = triggered_voiced_ms + classifier.total_gap_ms
+                                preroll = preroll[-2 * (pcm_rate * (speech_span_ms + 120) // 1000):]
                             if duplex_fsm is not None:
                                 if reaction_s is not None:
                                     duplex_fsm.record_stop_latency(reaction_s * 1000.0)

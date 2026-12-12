@@ -143,6 +143,28 @@ def test_early_ack_finishes_started_spoken_cue_cleanly_on_graceful_stop():
     asyncio.run(run())
 
 
+def test_conservative_barge_in_requires_sustained_speech_and_rejects_scattered_bursts():
+    from src.pipelines.live_turn import AcousticBargeClassifier
+
+    classifier = AcousticBargeClassifier(soft_min_ms=1000, sustained_barge_ms=1000)
+    for _ in range(18):
+        for _ in range(4):
+            assert classifier.feed(True, 3753, 20) != "barge_in"
+        for _ in range(4):
+            assert classifier.feed(False, 100, 20) != "barge_in"
+
+    # Leave enough silence to start a fresh turn, then tolerate one short pause.
+    for _ in range(7):
+        classifier.feed(False, 100, 20)
+    for _ in range(36):
+        assert classifier.feed(True, 3753, 20) == "none"
+    for _ in range(4):
+        assert classifier.feed(False, 100, 20) == "none"
+    for _ in range(13):
+        assert classifier.feed(True, 1500, 20) == "none"
+    assert classifier.feed(True, 1500, 20) == "barge_in"
+
+
 def test_acoustic_barge_classifier_backchannel_vs_barge_in():
     from src.pipelines.live_turn import AcousticBargeClassifier
 

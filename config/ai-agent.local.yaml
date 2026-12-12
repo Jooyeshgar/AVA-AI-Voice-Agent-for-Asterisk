@@ -367,7 +367,7 @@ barge_in:
   pipeline_adaptive_noise_floor_enabled: true
   pipeline_adaptive_noise_floor_multiplier: 3.2
   pipeline_adaptive_noise_floor_max_threshold: 2500
-  pipeline_live_barge_soft_min_ms: 720
+  pipeline_live_barge_soft_min_ms: 1000
   pipeline_live_barge_sustained_ms: 1000
   pipeline_live_barge_assertive_rms: 1800
   pipeline_live_barge_assertive_peak_rms: 2800

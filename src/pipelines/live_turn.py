@@ -303,6 +303,7 @@ class AcousticBargeClassifier:
         self.rms_time_sum = 0
         self.loud_voiced_ms = 0
         self.gap_ms = 0
+        self.total_gap_ms = 0
 
     def _is_assertive(self) -> bool:
         return (
@@ -319,14 +320,18 @@ class AcousticBargeClassifier:
             self.rms_time_sum += min(max(0, rms), self.assertive_peak_rms * 1.5) * frame_ms
             if rms >= self.assertive_peak_rms:
                 self.loud_voiced_ms += frame_ms
-            if self.voiced_ms >= self.soft_min_ms and self._is_assertive():
+            # Keep short natural gaps, but don't add scattered bursts into one interruption.
+            dense_speech = self.total_gap_ms * 3 <= self.voiced_ms
+            sustained = self.voiced_ms >= self.sustained_barge_ms
+            if dense_speech and (sustained or (self.voiced_ms >= self.soft_min_ms and self._is_assertive())):
                 return "barge_in"
-            if self.voiced_ms >= self.sustained_barge_ms:
-                return "barge_in"
+            if sustained:
+                self.reset()
             return "none"
 
         if self.voiced_ms > 0:
             self.gap_ms += frame_ms
+            self.total_gap_ms += frame_ms
             if self.gap_ms > self.hangover_ms:
                 is_backchannel = (
                     160 <= self.voiced_ms <= self.backchannel_max_ms
